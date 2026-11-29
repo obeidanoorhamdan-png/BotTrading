@@ -1195,7 +1195,7 @@ PROMPT_BUILDER = _build_prompt
 
 
 # ============================================
-# استدعاء الموديل (بدون JSON_SUFFIX — مدمج في البروميت)
+# استدعاء الموديل
 # ============================================
 async def _call_model(model, prompt, image_b64, max_tokens=4000):
     headers = {
@@ -1236,7 +1236,7 @@ async def _call_model(model, prompt, image_b64, max_tokens=4000):
                 content = (choices[0].get('message') or {}).get('content') or ''
                 content = content.strip()
                 if not content:
-                    print(f"⚠️ MODEL EMPTY RESPONSE (status=200)")
+                    print("⚠️ MODEL EMPTY RESPONSE (status=200)")
                     return {'model': model, 'success': False,
                             'error': 'رد فارغ من النموذج',
                             'error_kind': 'empty', 'status': 200}
@@ -1262,16 +1262,20 @@ async def _call_model(model, prompt, image_b64, max_tokens=4000):
 
 
 async def _send_long(message, text, chunk=4000):
-    """إرسال نص طويل مقسم على تيليجرام."""
+    """إرسال نص طويل مقسم على تيليجرام — مع fallback بدون Markdown."""
+    if not text or not text.strip():
+        await message.reply_text("⚠️ الرد فارغ.")
+        return
     for i in range(0, len(text), chunk):
         piece = text[i:i+chunk]
         try:
             await message.reply_text(piece, parse_mode="Markdown")
-        except Exception:
+        except Exception as e1:
+            print(f"⚠️ _send_long markdown fail: {e1}")
             try:
                 await message.reply_text(piece)
-            except Exception as e:
-                print(f"⚠️ _send_long fail: {e}")
+            except Exception as e2:
+                print(f"❌ _send_long plain fail: {e2}")
 
 
 # ============================================
@@ -1279,20 +1283,34 @@ async def _send_long(message, text, chunk=4000):
 # ============================================
 async def analyze_chart_image(update, context, image_path, candle, trade_time, symbol,
                                send_wait=True):
+    """
+    تحليل صورة الشارت — محصّن ضد كل الأخطاء.
+    - ترسل رسالة انتظار فوراً
+    - تعدّلها بالنتيجة
+    - لو فشل التعديل → ترسل رسالة جديدة
+    """
     user_id = update.effective_user.id
     wait_msg = None
     compressed = None
     message = update.effective_message
 
-    try:
-        if send_wait:
+    print(f"🔵 [ANALYZE] بدء التحليل | user={user_id} | symbol={symbol} | candle={candle}")
+
+    # ═══ 1) إرسال رسالة الانتظار فوراً (قبل أي فحص) ═══
+    if send_wait:
+        try:
             wait_msg = await message.reply_text(
                 "🧠 **جاري تحليل الشارت...**\n⏳ 8-15 ثانية"
             )
+            print(f"🟢 [ANALYZE] رسالة الانتظار أُرسلت (id={wait_msg.message_id})")
+        except Exception as e:
+            print(f"❌ [ANALYZE] فشل إرسال رسالة الانتظار: {e}")
 
-        # فحص الاشتراك
+    try:
+        # ═══ 2) فحص الاشتراك ═══
         if user_id != ADMIN_ID:
-            sub_ok, _, _ = SubscriptionSystem.check_subscription(user_id)
+            sub_ok, sub_name, _ = SubscriptionSystem.check_subscription(user_id)
+            print(f"🟡 [ANALYZE] فحص اشتراك: ok={sub_ok} name={sub_name}")
             if not sub_ok and SystemSettings.get('analysis_requires_subscription', 1) == 1:
                 txt = "⚠️ التحليل للمشتركين فقط.\n\n🔑 فعّل اشتراكك: /activate"
                 if wait_msg:
@@ -1301,41 +1319,54 @@ async def analyze_chart_image(update, context, image_path, candle, trade_time, s
                     await message.reply_text(txt)
                 return None
 
-        # ضغط + ترميز
-        compressed = compress_image(image_path)
-        b64 = encode_image(compressed)
+        # ═══ 3) ضغط + ترميز الصورة ═══
+        try:
+            compressed = compress_image(image_path)
+            b64 = encode_image(compressed)
+        except Exception as e:
+            print(f"❌ [ANALYZE] فشل ضغط/ترميز: {e}")
+            b64 = None
+
         if not b64:
-            txt = "❌ فشل قراءة الصورة."
+            txt = "❌ فشل قراءة الصورة. حاول مرة أخرى."
             if wait_msg:
                 await _safe_edit(wait_msg, txt, parse_mode=None)
             else:
                 await message.reply_text(txt)
             return None
 
-        # البروميت + الاستدعاء
+        print(f"🟢 [ANALYZE] الصورة جاهزة (b64 len={len(b64)})")
+
+        # ═══ 4) بناء البروميت + استدعاء الموديل ═══
         session = get_market_session(user_id)
         prompt = PROMPT_BUILDER(symbol, candle, trade_time, session)
+        print(f"🟢 [ANALYZE] البروميت جاهز (len={len(prompt)})")
+
         result = await _call_model(SINGLE_MODEL, prompt, b64)
 
-        # ❌ فشل المزود — أظهر السبب للمستخدم
+        # ═══ 5) فشل الموديل ═══
         if not result.get('success'):
             kind = result.get('error_kind', 'unknown')
             err_detail = result.get('error', '')[:150]
             txt = USER_MSG_BY_KIND.get(kind, DEFAULT_PROVIDER_MSG)
             if err_detail:
                 txt += f"\n\n🔍 {err_detail}"
-            print(f"❌ Provider fail [{kind}]: {err_detail}")
+            print(f"❌ [ANALYZE] فشل الموديل [{kind}]: {err_detail}")
             if wait_msg:
                 await _safe_edit(wait_msg, txt, parse_mode=None)
             else:
                 await message.reply_text(txt)
-            await _alert_admin_provider(context, kind, err_detail)
+            try:
+                await _alert_admin_provider(context, kind, err_detail)
+            except Exception:
+                pass
             return None
 
-        # ✅ نجاح — النص الخام كما رجّعه النموذج
+        # ═══ 6) نجاح — النص الخام ═══
         raw = result['content']
+        print(f"🟢 [ANALYZE] رد الموديل (len={len(raw)})")
 
-        # 🔍 كشف رفض الصورة
+        # ═══ 7) كشف رفض الصورة ═══
         if 'الصورة غير صالحة' in raw and 'الصورة صالحة' not in raw:
             txt = ("⚠️ الصورة غير صالحة للتحليل.\n"
                    "يرجى إرسال لقطة أوضح تظهر فيها الشموع والأسعار والوقت.")
@@ -1345,27 +1376,35 @@ async def analyze_chart_image(update, context, image_path, candle, trade_time, s
                 await message.reply_text(txt)
             return None
 
-        # 📤 إرسال للمستخدم — محصّن ضد فشل Markdown + تقسيم > 4096
+        # ═══ 8) إرسال النتيجة للمستخدم ═══
+        sent = False
         if wait_msg:
             first_chunk = raw[:4000]
             ok = await _safe_edit(wait_msg, first_chunk, parse_mode="Markdown")
-            if not ok:
-                # فشل التعديل — أرسل رسالة جديدة بدل تعديل القديمة
-                await _send_long(message, raw)
-            else:
+            print(f"🟡 [ANALYZE] _safe_edit result: {ok}")
+            if ok:
+                sent = True
                 # أرسل الباقي لو النص > 4000
                 for i in range(4000, len(raw), 4000):
                     await _send_long(message, raw[i:i+4000])
-        else:
+
+        if not sent:
+            # فشل التعديل → أرسل رسالة جديدة
+            print(f"🟠 [ANALYZE] fallback: إرسال رسالة جديدة")
             await _send_long(message, raw)
 
-        # عدّادات
-        SubscriptionSystem.increment_usage(user_id, ANALYSIS_FEATURE)
-        ReferralSystem.add_points(
-            user_id, SystemSettings.get('analysis_points', 1), 'analysis'
-        )
+        print(f"🟢 [ANALYZE] تم إرسال النتيجة للمستخدم")
 
-        # نشر القناة — نفس النص حرفياً (إذا مفعل)
+        # ═══ 9) عدّادات ═══
+        try:
+            SubscriptionSystem.increment_usage(user_id, ANALYSIS_FEATURE)
+            ReferralSystem.add_points(
+                user_id, SystemSettings.get('analysis_points', 1), 'analysis'
+            )
+        except Exception as e:
+            print(f"⚠️ [ANALYZE] عدّادات: {e}")
+
+        # ═══ 10) نشر القناة ═══
         if SystemSettings.get('channel_auto_post', 1) == 1:
             channel = ChannelSettings.get('main')
             if channel:
@@ -1377,24 +1416,33 @@ async def analyze_chart_image(update, context, image_path, candle, trade_time, s
                         await context.bot.send_message(
                             chat_id=channel, text=raw[4000:8000], parse_mode="Markdown"
                         )
-                    print(f"✅ نشرت للقناة: {symbol}")
+                    print(f"✅ [ANALYZE] نُشر للقناة: {symbol}")
                 except Exception as e:
-                    print(f"⚠️ نشر القناة: {e}")
+                    print(f"⚠️ [ANALYZE] نشر القناة: {e}")
 
         return raw
 
     except Exception as e:
-        print(f"❌ analyze_chart_image: {e}")
+        print(f"❌ [ANALYZE] استثناء عام: {e}")
         traceback.print_exc()
-        err_txt = f"❌ خطأ أثناء التحليل:\n{str(e)[:150]}"
+        err_txt = f"❌ خطأ أثناء التحليل:\n{str(e)[:200]}"
         if wait_msg:
-            await _safe_edit(wait_msg, err_txt, parse_mode=None)
+            ok = await _safe_edit(wait_msg, err_txt, parse_mode=None)
+            if not ok:
+                try:
+                    await message.reply_text(err_txt)
+                except Exception:
+                    pass
         else:
-            await message.reply_text(err_txt)
+            try:
+                await message.reply_text(err_txt)
+            except Exception:
+                pass
         return None
     finally:
         if compressed and compressed != image_path:
             safe_remove(compressed)
+        print(f"🔵 [ANALYZE] انتهى التحليل")
 
 # ============================================
 # الأزرار أونلاين (TradingView)
