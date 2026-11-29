@@ -52,7 +52,7 @@ if not MISTRAL_KEY:
     raise ValueError("MISTRAL_KEY مطلوب")
 
 MISTRAL_URL = "https://codex-relay.codes/v1/chat/completions"
-MODELS_FOR_ANALYSIS = ["gpt-6.1-sol", "gpt-6-astra", "gpt-6-luna"]
+MODELS_FOR_ANALYSIS = ["gpt-6-astra"]
 MODEL_CHAT = "gpt-6-luna"
 
 DB_NAME = "abood-gpt.db"
@@ -831,7 +831,7 @@ rate_limiter = RateLimiter()
 # ============================================
 # Cache للتحليل (يُحفظ فقط بعد نجاح التحليل)
 # ============================================
-CACHE_TTL = 300  # 5 دقائق
+CACHE_TTL = 0  # 5 دقائق
 analysis_cache = {}  # {key: {'result': ..., 'timestamp': ...}}
 cache_lock = threading.Lock()
 
@@ -1097,8 +1097,23 @@ def init_all_dbs():
     print("✅ All DBs initialized")
 
 # ============================================
-# برومبتات التحليل الثلاثي (قراءة مباشرة بالذكاء الاصطناعي)
+# [MODIFIED] فرض موديل واحد — تجاهل أي تعريف سابق
 # ============================================
+MODELS_FOR_ANALYSIS = ["gpt-6-astra"]   # موديل واحد فقط، يُفرض هنا
+SINGLE_MODEL = MODELS_FOR_ANALYSIS[0]   # اختصار
+SINGLE_PROMPT_BUILDER = None            # سيُحدَّد بعد تعريف الدوال
+
+# [MODIFIED] إلغاء الكاش — كل صورة تُحلَّل من جديد
+CACHE_TTL = 0
+
+# [MODIFIED] تعطيل فحص المزود لتوفير استدعاء HTTP إضافي
+# اجعلها True إذا أردت فحص المفتاح قبل كل تحليل
+PROVIDER_HEALTH_CHECK = False
+
+ANALYSIS_FEATURE = "chart_analysis_1model"
+LOW_CONFIDENCE_THRESHOLD = 60
+
+
 DURATION_LABELS = {
     "قصير (1m-15m)": "سكالبينج سريع (1-15 دقيقة)",
     "متوسط (4h-Daily)": "سوينج متوسط (4 ساعات - يومي)",
@@ -1114,7 +1129,7 @@ PRO_RISK_RULES = """🛡️ **قاعدة احترافية إلزامية (الز
 5. القرار مبني على قراءتك المباشرة للصورة (الهيكل، الزخم، السيولة، القمم والقيعان)، وليس على قاعدة جامدة. اختر أي قرار من القائمة بما فيه الاحتفاظ إذا كانت الصورة لا تعطي أفضلية حقيقية.
 """
 
-# تنسيق الرد النصي المطلوب (ثابت لكل النماذج)
+# تنسيق الرد النصي المطلوب
 OUTPUT_FORMAT = """📤 **أجب بالتنسيق التالي (ثم سطر JSON في النهاية):**
 
 📊 التحليل الفني المتقدم:
@@ -1154,7 +1169,6 @@ OUTPUT_FORMAT = """📤 **أجب بالتنسيق التالي (ثم سطر JSON
 5. إن كانت الصورة غير صالحة للتحليل، اكتب سطر بروتوكول الفشل الذاتي فقط (الصورة غير صالحة - يرجى إرسال صورة أوضح) ولا تضف سطر JSON.
 """
 
-# ملحق JSON الإلزامي: يُلحق بنهاية كل prompt عبر _call_model
 JSON_SUFFIX = """
 ━━━━━━━━━━━━━━━━━━
 📌 **سطر JSON إلزامي في نهاية الرد:**
@@ -1189,20 +1203,6 @@ def _build_prompt_common(role_title, role_focus, steps, symbol, candle, trade_ti
 """
 
 
-def _build_prompt_sol(symbol, candle, trade_time, candles_count, session):
-    steps = (
-        "1) تحقق من صلاحية الصورة، ثم استخرج السعر الحالي ووقت المنصة وأعلى قمة وأدنى قاع ظاهرين.\n"
-        "2) اقرأ الهيكل: BOS / CHoCH / Order Block / FVG، وحدد آخر قمم وقيعان مهمة.\n"
-        "3) قيّم الزخم من أجسام آخر الشموع وأحجامها وهل هو تسارع أم استنفاد.\n"
-        "4) اقرأ الفتائل والذيول وهل هناك رفض سعري عند مستوى.\n"
-        "5) حدد التوقيت داخل الشمعة وجدوى الدخول الآن مقابل الانتظار.\n"
-        "6) خذ قرارك النهائي بناءً على اجتماع القراءات لا على عنصر واحد."
-    )
-    return _build_prompt_common(
-        "المحلل البصري V8.0", "خبير استخراج البيانات الدقيقة من صور الشارت وقراءة السلوك السعري.",
-        steps, symbol, candle, trade_time, candles_count, session)
-
-
 def _build_prompt_astra(symbol, candle, trade_time, candles_count, session):
     steps = (
         "1) تحقق من صلاحية الصورة.\n"
@@ -1217,32 +1217,103 @@ def _build_prompt_astra(symbol, candle, trade_time, candles_count, session):
         steps, symbol, candle, trade_time, candles_count, session)
 
 
-def _build_prompt_luna(symbol, candle, trade_time, candles_count, session):
-    steps = (
-        "1) تحقق من صلاحية الصورة.\n"
-        "2) قيّم زخم آخر الشموع (حجم الجسم نسبة للمدى) وهل هناك تسارع أم تباطؤ.\n"
-        "3) افحص الفتائل: ذيل كبير عند مستوى = رفض سعري محتمل.\n"
-        "4) قارن حجم الشمعة الأخيرة بالسابقة: شمعة ضخمة بعد حركة طويلة قد تعني إجهاداً.\n"
-        "5) انظر لموقع السعر من القمم والقيعان القريبة قبل أن تعتبر الزخم فرصة.\n"
-        "6) كن سريعاً وعملياً، لكن الفرصة الحقيقية هي التي يدعمها السياق وليس الزخم وحده."
-    )
-    return _build_prompt_common(
-        "صائد الزخم السريع V8.0", "قناص فرص فوري يقرأ الزخم والفتائل بسرعة ودقة.",
-        steps, symbol, candle, trade_time, candles_count, session)
-
-
-PROMPT_BUILDERS = {
-    "gpt-6.1-sol": _build_prompt_sol,
-    "gpt-6-astra": _build_prompt_astra,
-    "gpt-6-luna": _build_prompt_luna,
-}
+# [MODIFIED] بروميت واحد فقط — لا قائمة بناءات متعددة
+PROMPT_BUILDER = _build_prompt_astra   # البروميت الوحيد المستخدم
 
 
 # ============================================
-# محرك التحليل الثلاثي — النسخة V8.2
+# [MODIFIED] فحص المزود (اختياري — معطّل افتراضياً)
+# ============================================
+_provider_health_cache = {'ok': None, 'ts': 0, 'kind': '', 'detail': ''}
+_PROVIDER_HEALTH_TTL = 120
+_last_admin_alert = {'ts': 0, 'kind': ''}
+
+
+def _classify_provider_error(status_code, body_text):
+    body = (body_text or '').lower()
+    if status_code == 403 and ('insufficient' in body or 'balance' in body):
+        return 'balance', 'رصيد مزود الذكاء الاصطناعي غير كافٍ'
+    if status_code == 401:
+        return 'auth', 'مفتاح المزود غير صالح أو منتهي'
+    if status_code == 429:
+        return 'rate', 'تجاوز حد الطلبات لدى المزود'
+    if status_code in (500, 502, 503, 504):
+        return 'server', 'خادم المزود غير متاح مؤقتاً'
+    if status_code == 403:
+        return 'forbidden', 'المزود رفض الطلب (403)'
+    return 'unknown', f'خطأ مزود ({status_code})'
+
+
+def check_provider_health(force=False):
+    global _provider_health_cache
+    now = time.time()
+    if (not force and _provider_health_cache['ok'] is not None
+            and now - _provider_health_cache['ts'] < _PROVIDER_HEALTH_TTL):
+        c = _provider_health_cache
+        return c['ok'], c.get('kind', ''), c['detail']
+    try:
+        r = requests.post(
+            MISTRAL_URL,
+            headers={"Authorization": f"Bearer {MISTRAL_KEY}",
+                     "Content-Type": "application/json"},
+            json={"model": SINGLE_MODEL,
+                  "messages": [{"role": "user", "content": "ping"}],
+                  "max_tokens": 1, "temperature": 0},
+            timeout=20
+        )
+        if r.status_code == 200:
+            _provider_health_cache = {'ok': True, 'ts': now, 'kind': 'ok', 'detail': ''}
+            return True, 'ok', ''
+        kind, detail = _classify_provider_error(r.status_code, r.text)
+        _provider_health_cache = {'ok': False, 'ts': now, 'kind': kind, 'detail': detail}
+        return False, kind, detail
+    except Exception as e:
+        _provider_health_cache = {'ok': False, 'ts': now, 'kind': 'network',
+                                  'detail': str(e)[:120]}
+        return False, 'network', str(e)[:120]
+
+
+USER_MSG_BY_KIND = {
+    'balance': ("⚠️ خدمة التحليل غير متاحة حالياً.\n"
+                "السبب: رصيد مزود الذكاء الاصطناعي غير كافٍ.\n"
+                "تم إبلاغ الإدارة، حاول لاحقاً."),
+    'auth':    ("⚠️ خدمة التحليل غير متاحة حالياً.\n"
+                "السبب: مفتاح المزود غير صالح.\n"
+                "تم إبلاغ الإدارة."),
+    'rate':    ("⏳ المزود مشغول حالياً (تجاوز حد الطلبات).\n"
+                "حاول مرة أخرى بعد دقيقة."),
+    'server':  ("⏳ خادم التحليل غير متاح مؤقتاً.\n"
+                "حاول مرة أخرى بعد قليل."),
+    'network': ("📡 تعذر الاتصال بخادم التحليل.\n"
+                "تحقق من الشبكة وحاول لاحقاً."),
+}
+DEFAULT_PROVIDER_MSG = ("⚠️ خدمة التحليل غير متاحة حالياً.\n"
+                        "تم إبلاغ الإدارة، حاول لاحقاً.")
+
+
+async def _alert_admin_provider(context, kind, detail):
+    global _last_admin_alert
+    now = time.time()
+    if _last_admin_alert['kind'] == kind and now - _last_admin_alert['ts'] < 600:
+        return
+    _last_admin_alert = {'ts': now, 'kind': kind}
+    try:
+        await context.bot.send_message(
+            chat_id=ADMIN_ID,
+            text=(f"🚨 **تعطل مزود التحليل**\n"
+                  f"النوع: `{kind}`\n"
+                  f"التفاصيل: {detail}\n\n"
+                  f"🔧 تحقق من رصيد/مفتاح `MISTRAL_KEY`."),
+            parse_mode="Markdown"
+        )
+    except Exception:
+        pass
+
+
+# ============================================
+# [MODIFIED] استدعاء الموديل الواحد
 # ============================================
 async def _call_model(model, prompt, image_b64, max_tokens=2500):
-    """استدعاء النموذج مع إلحاق JSON_SUFFIX وفحص الرد الفارغ وإعادة محاولة واحدة للأخطاء المؤقتة"""
     headers = {
         "Authorization": f"Bearer {MISTRAL_KEY}",
         "Content-Type": "application/json"
@@ -1254,8 +1325,8 @@ async def _call_model(model, prompt, image_b64, max_tokens=2500):
             "role": "user",
             "content": [
                 {"type": "text", "text": full_prompt},
-                # نوع الصورة image/jpeg ليتطابق مع compress_image
-                {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{image_b64}"}}
+                {"type": "image_url",
+                 "image_url": {"url": f"data:image/jpeg;base64,{image_b64}"}}
             ]
         }],
         "max_tokens": max_tokens,
@@ -1265,7 +1336,10 @@ async def _call_model(model, prompt, image_b64, max_tokens=2500):
         "presence_penalty": 0.1
     }
 
-    last_error = 'خطأ غير معروف'
+    last_status = 0
+    last_kind = 'unknown'
+    last_detail = 'خطأ غير معروف'
+
     for attempt in range(2):
         try:
             loop = asyncio.get_running_loop()
@@ -1279,23 +1353,29 @@ async def _call_model(model, prompt, image_b64, max_tokens=2500):
                 content = (choices[0].get('message') or {}).get('content') or ''
                 content = content.strip()
                 if not content:
-                    last_error = 'رد فارغ من النموذج'
-                else:
-                    return {'model': model, 'success': True, 'content': content}
-            else:
-                last_error = f"HTTP {r.status_code}: {r.text[:200]}"
-                if r.status_code not in (429, 500, 502, 503, 504):
-                    break
+                    return {'model': model, 'success': False,
+                            'error': 'رد فارغ من النموذج',
+                            'error_kind': 'empty', 'status': 200}
+                return {'model': model, 'success': True, 'content': content}
+
+            last_status = r.status_code
+            last_kind, last_detail = _classify_provider_error(r.status_code, r.text)
+            if last_status in (401, 403):
+                break
         except Exception as e:
-            last_error = str(e)
+            last_status = 0
+            last_kind = 'network'
+            last_detail = str(e)[:120]
+
         if attempt == 0:
             await asyncio.sleep(2)
 
-    return {'model': model, 'success': False, 'error': last_error}
+    err_msg = f"{last_detail} (HTTP {last_status})" if last_status else last_detail
+    return {'model': model, 'success': False,
+            'error': err_msg, 'error_kind': last_kind, 'status': last_status}
 
 
 def _extract_number(text, price_hint=False):
-    """استخراج رقم بدقة مع دعم الأسعار الصغيرة والفواصل"""
     if not text:
         return None
     s = str(text).strip()
@@ -1317,7 +1397,6 @@ def _extract_number(text, price_hint=False):
 
 
 def _to_float(v):
-    """تحويل قيمة JSON إلى رقم موجب أو None"""
     if v is None or isinstance(v, bool):
         return None
     try:
@@ -1328,7 +1407,6 @@ def _to_float(v):
 
 
 def _map_decision(raw):
-    """تفسير القرار بأمان مع منع النفي"""
     d = (raw or '').strip().lower()
     if any(w in d for w in ['لا شراء', 'لا بيع', 'احتفاظ', 'hold', 'انتظار', 'wait']):
         return 'HOLD'
@@ -1342,7 +1420,6 @@ def _map_decision(raw):
 
 
 def _extract_json(text):
-    """استخراج آخر كائن JSON يحتوي على decision من نص الرد (يتجاهل كتل markdown)"""
     if not text:
         return None
     cleaned = re.sub(r'```(?:json)?', '', text)
@@ -1371,10 +1448,6 @@ def _extract_json(text):
 
 
 def _validate_price_logic(p):
-    """
-    فحص منطق الأسعار الأساسي: لا يحذف ولا يعدّل أي سعر.
-    يضع علامة تحذير فقط عند وجود تناقض واضح مع اتجاه القرار.
-    """
     p['price_warning'] = ''
     d = p.get('decision')
     entry, sl = p.get('entry'), p.get('sl')
@@ -1395,7 +1468,6 @@ def _validate_price_logic(p):
 
 
 def _parse_response(content):
-    """قراءة JSON أولاً، ثم القراءة النصية كخيار احتياطي فقط عند غياب JSON"""
     if not content:
         return {'valid': False, 'decision': 'HOLD', 'confidence': 0}
 
@@ -1421,7 +1493,6 @@ def _parse_response(content):
 
     data = _extract_json(text)
 
-    # فحص صلاحية الصورة (لا يُطبّق إذا وُجد JSON)
     if data is None:
         fail_line = grab(r'بروتوكول الفشل الذاتي[^:]*:\s*([^\n]+)', '') or ''
         if 'غير صالحة' in fail_line and 'الصورة صالحة' not in fail_line:
@@ -1429,7 +1500,6 @@ def _parse_response(content):
             p['image_valid'] = False
             return p
 
-    # ---- حقول نصية وصفية (للعرض) ----
     p['platform_time'] = grab(r'الوقت على المنصة[^:]*:\s*([^\n]+)')
     p['structure'] = grab(r'حالة الهيكل[^:]*:\s*([^\n+(]+)', 'غير محدد')
     agree = grab(r'توافق 4/4 إطارات[^:]*:\s*([^\n)]+)', '')
@@ -1446,7 +1516,6 @@ def _parse_response(content):
     p['reasoning'] = p['liquidity_map']
 
     def note_of(raw):
-        """يستخرج الوصف بعد السعر في سطر الهدف/الوقف"""
         if raw and ' - ' in raw:
             return raw.split(' - ', 1)[1].strip()
         return ''
@@ -1458,7 +1527,6 @@ def _parse_response(content):
     p['sl_note'] = note_of(sl_raw)
 
     if data is not None:
-        # ---- JSON أولاً ----
         p['decision_raw'] = str(data.get('decision', 'HOLD'))
         p['decision'] = _map_decision(p['decision_raw'])
         try:
@@ -1480,7 +1548,6 @@ def _parse_response(content):
         if data.get('reason'):
             p['reasoning'] = str(data['reason'])
     else:
-        # ---- قراءة نصية احتياطية عند غياب JSON ----
         p['current_price'] = _extract_number(grab(r'السعر الحالي[^:]*:\s*([^\n]+)'))
         p['entry'] = _extract_number(grab(r'نقطة الدخول:\s*([^\n]+)')) or p['current_price']
         p['decision_raw'] = grab(r'القرار الفني[^:]*:\s*([^\n]+)', 'احتفاظ')
@@ -1501,49 +1568,31 @@ def _parse_response(content):
 
 
 def _consensus(results):
-    """
-    تصويت مرجّح بثقة النماذج الفعلية دون إضافة نقاط ثقة وهمية.
-    مستويات الدخول والأهداف تؤخذ من أعلى النماذج ثقة ضمن المتفقين على القرار،
-    حتى لا تُخلط أرقام من قراءات مختلفة للشارت.
-    """
+    """مع موديل واحد: نأخذ النتيجة مباشرة (لا تصويت)."""
     valid = [r for r in results if r.get('success') and r.get('parsed', {}).get('valid')]
 
     if not valid:
         return {'decision': 'HOLD', 'confidence': 0,
-                'reasoning': 'فشل النماذج', 'votes': {},
+                'reasoning': 'فشل النموذج', 'votes': {},
                 'models_used': [], 'agreeing_count': 0, 'total_models': 0,
-                'best': {}, 'success_rate': None}
+                'best': {}, 'success_rate': None,
+                'entry': None, 'sl': None,
+                'tp1': None, 'tp2': None, 'tp3': None}
 
-    weighted = {}
-    raw_votes = {}
-    for r in valid:
-        d = r['parsed']['decision']
-        c = r['parsed'].get('confidence', 50) or 0
-        weighted[d] = weighted.get(d, 0) + max(c, 1)
-        raw_votes[d] = raw_votes.get(d, 0) + 1
-
-    final = max(weighted, key=lambda k: (weighted[k], raw_votes[k]))
-    agreeing = [r for r in valid if r['parsed']['decision'] == final] or valid
-    avg_conf = round(sum(r['parsed'].get('confidence', 50) or 0 for r in agreeing) / len(agreeing))
-
-    best_r = max(agreeing, key=lambda r: r['parsed'].get('confidence', 0) or 0)
-    best = best_r['parsed']
-
-    srs = [r['parsed']['success_rate'] for r in agreeing if r['parsed'].get('success_rate') is not None]
-    avg_sr = round(sum(srs) / len(srs)) if srs else None
-
+    # [MODIFIED] موديل واحد دائماً
+    r = valid[0]
+    p = r['parsed']
     return {
-        'decision': final, 'confidence': avg_conf, 'success_rate': avg_sr,
-        'votes': dict(raw_votes),
-        'entry': best.get('entry'), 'sl': best.get('sl'),
-        'tp1': best.get('tp1'), 'tp2': best.get('tp2'), 'tp3': best.get('tp3'),
-        'best': best, 'best_model': best_r['model'],
-        'reasoning': " | ".join(
-            f"{r['model'].split('-')[-1]}:{r['parsed']['decision']}({r['parsed']['confidence']}%)"
-            for r in valid
-        ),
-        'models_used': [r['model'] for r in valid],
-        'agreeing_count': len(agreeing), 'total_models': len(valid),
+        'decision': p['decision'],
+        'confidence': p.get('confidence', 50) or 0,
+        'success_rate': p.get('success_rate'),
+        'votes': {p['decision']: 1},
+        'entry': p.get('entry'), 'sl': p.get('sl'),
+        'tp1': p.get('tp1'), 'tp2': p.get('tp2'), 'tp3': p.get('tp3'),
+        'best': p, 'best_model': r['model'],
+        'reasoning': f"{r['model']}:{p['decision']}({p.get('confidence', 50)}%)",
+        'models_used': [r['model']],
+        'agreeing_count': 1, 'total_models': 1,
     }
 
 
@@ -1564,7 +1613,6 @@ def _duration_text(t):
 
 
 def _md_clean(s, limit=160):
-    """تنظيف نص قادم من النموذج حتى لا يكسر تنسيق Markdown في تيليجرام"""
     if not s:
         return "—"
     s = re.sub(r'[*_`\[\]]', '', str(s)).strip()
@@ -1572,7 +1620,6 @@ def _md_clean(s, limit=160):
 
 
 async def _safe_edit(msg, text, parse_mode="Markdown"):
-    """تعديل رسالة مع رجوع تلقائي لنص عادي إذا فشل Markdown"""
     try:
         await msg.edit_text(text, parse_mode=parse_mode)
         return True
@@ -1610,14 +1657,12 @@ def _format_final(symbol, candle, trade_time, candles_count, session, cons, resu
     else:
         strength, se = 'ضعيفة', '❄️'
 
-    ok = sum(1 for r in results if r.get('success'))
     votes = cons.get('votes', {})
     vote_str = " | ".join([f"{k}:{v}" for k, v in votes.items() if v > 0])
 
     best = cons.get('best') or {}
     structure = _md_clean(best.get('structure'), 40)
-    agree = 'نعم' if any(r['parsed'].get('timeframe_agreement')
-                         for r in results if r.get('parsed', {}).get('valid')) else 'لا'
+    agree = 'نعم' if best.get('timeframe_agreement') else 'لا'
     platform_time = _md_clean(best.get('platform_time') or session['utc_time'], 40)
     liquidity = _md_clean(best.get('liquidity_map'), 120)
     elapsed = _md_clean(best.get('elapsed'), 60)
@@ -1642,12 +1687,18 @@ def _format_final(symbol, candle, trade_time, candles_count, session, cons, resu
         extra = f" - {_md_clean(note, 90)}" if note else ""
         return f"{label} {_fmt_price(price)}{extra}"
 
-    trap_active = d == 'TRAP' or 'نشط' in (best.get('liquidity_trap') or '') and 'غير نشط' not in (best.get('liquidity_trap') or '')
+    trap_raw = best.get('liquidity_trap') or ''
+    trap_active = (d == 'TRAP') or ('نشط' in trap_raw and 'غير نشط' not in trap_raw)
     liq_ok = best.get('liquidity_ok')
     sr = cons.get('success_rate')
     sr_txt = f"{sr}%" if sr is not None else f"{conf}%"
 
-    lines = [
+    lines = []
+    if conf < LOW_CONFIDENCE_THRESHOLD:
+        lines.append("⚠️ **ثقة منخفضة — توصية غير مؤكدة، راجع الشارت يدوياً**")
+        lines.append("")
+
+    lines += [
         "📊 التحليل الفني المتقدم:",
         "• بروتوكول الفشل الذاتي: الصورة صالحة",
         f"• الوقت على المنصة (المرجع): {platform_time}",
@@ -1687,7 +1738,7 @@ def _format_final(symbol, candle, trade_time, candles_count, session, cons, resu
     lines += [
         "",
         "━━━━━━━━━━━━━━━━━━",
-        f"🤖 **التصويت:** {ok}/{len(MODELS_FOR_ANALYSIS)} نماذج | {vote_str}",
+        f"🤖 **الموديل:** `{SINGLE_MODEL}` | القرار: {vote_str}",
         f"🧮 **التفصيل:** {_md_clean(cons.get('reasoning'), 200)}",
         f"📊 **الجلسة:** {session['session']} ({session['volatility']})",
         f"⚙️ **الفريم:** {candle} | **الشموع:** {candles_count}",
@@ -1695,6 +1746,9 @@ def _format_final(symbol, candle, trade_time, candles_count, session, cons, resu
     return "\n".join(lines)
 
 
+# ============================================
+# [MODIFIED] تحليل صورة — استدعاء واحد فقط
+# ============================================
 async def analyze_chart_image(update, context, image_path, candle, trade_time, symbol,
                                candles_count=100, send_wait=True):
     user_id = update.effective_user.id
@@ -1704,9 +1758,8 @@ async def analyze_chart_image(update, context, image_path, candle, trade_time, s
     try:
         if send_wait:
             wait_msg = await message.reply_text(
-                "🧠 **التحليل الثلاثي الاحترافي...**\n"
-                "🟢 بصري | 🔴 هيكلي | ⚡ زخمي\n"
-                "⏳ 20-35 ثانية"
+                "🧠 **جاري تحليل الشارت...**\n"
+                "⏳ 8-15 ثانية"
             )
 
         if user_id != ADMIN_ID:
@@ -1721,6 +1774,19 @@ async def analyze_chart_image(update, context, image_path, candle, trade_time, s
                         await message.reply_text(txt)
                     return None
 
+        # [MODIFIED] فحص المزود اختياري فقط
+        if PROVIDER_HEALTH_CHECK:
+            loop = asyncio.get_running_loop()
+            healthy, kind, detail = await loop.run_in_executor(None, check_provider_health)
+            if not healthy:
+                txt = USER_MSG_BY_KIND.get(kind, DEFAULT_PROVIDER_MSG)
+                if wait_msg:
+                    await _safe_edit(wait_msg, txt, parse_mode=None)
+                else:
+                    await message.reply_text(txt)
+                await _alert_admin_provider(context, kind, detail)
+                return None
+
         compressed = compress_image(image_path)
         b64 = encode_image(compressed)
         if not b64:
@@ -1731,47 +1797,37 @@ async def analyze_chart_image(update, context, image_path, candle, trade_time, s
                 await message.reply_text(txt)
             return None
 
-        # بصمة الصورة بعد تجهيز b64، ومفتاح الكاش يعتمد عليها
-        img_hash = hashlib.md5(b64.encode()).hexdigest()
-        cache_key = f"analysis_{user_id}_{symbol}_{candle}_{trade_time}_{img_hash}"
-        cached = cache_get(cache_key)
-        if cached:
-            if wait_msg:
-                await _safe_edit(wait_msg, cached)
-            else:
-                await _safe_reply(message, cached)
-            return cached
-
+        # [MODIFIED] لا كاش — كل صورة تُحلَّل مباشرة
         session = get_market_session(user_id)
 
-        tasks = []
-        for m in MODELS_FOR_ANALYSIS:
-            builder = PROMPT_BUILDERS.get(m)
-            if builder:
-                prompt = builder(symbol, candle, trade_time, candles_count, session)
-                tasks.append(_call_model(m, prompt, b64))
-
-        raw = await asyncio.gather(*tasks, return_exceptions=True)
+        # [MODIFIED] استدعاء واحد فقط — لا حلقة، لا قائمة
+        prompt = PROMPT_BUILDER(symbol, candle, trade_time, candles_count, session)
+        result = await _call_model(SINGLE_MODEL, prompt, b64)
         processed = []
-        for r in raw:
-            if isinstance(r, Exception):
-                processed.append({'success': False, 'error': str(r), 'model': 'unknown'})
-            elif r.get('success'):
-                r['parsed'] = _parse_response(r['content'])
-                processed.append(r)
-            else:
-                processed.append(r)
+        if result.get('success'):
+            result['parsed'] = _parse_response(result['content'])
+            processed.append(result)
+        else:
+            processed.append(result)
 
-        responded = [r for r in processed if r.get('success')]
-        valid = [r for r in responded if r.get('parsed', {}).get('valid')]
+        valid = [r for r in processed if r.get('success') and r.get('parsed', {}).get('valid')]
 
-        # فشل كامل: لا نحتسب استخداماً ولا نحفظ في الكاش
         if not valid:
-            if responded:
+            provider_fails = [r for r in processed
+                              if not r.get('success')
+                              and r.get('error_kind') in
+                              ('balance', 'auth', 'rate', 'server', 'network')]
+            if provider_fails:
+                kinds = [r.get('error_kind') for r in provider_fails]
+                top_kind = kinds[0] if kinds else 'unknown'
+                txt = USER_MSG_BY_KIND.get(top_kind, DEFAULT_PROVIDER_MSG)
+                errs = str(provider_fails[0].get('error', ''))[:120]
+                await _alert_admin_provider(context, top_kind, errs)
+            elif processed[0].get('success'):
                 txt = ("⚠️ الصورة غير صالحة للتحليل.\n"
                        "يرجى إرسال لقطة أوضح للشارت تظهر فيها الشموع والأسعار والوقت.")
             else:
-                errs = "; ".join(str(r.get('error', ''))[:60] for r in processed[:2])
+                errs = str(processed[0].get('error', ''))[:100]
                 txt = f"❌ تعذر إكمال التحليل حالياً. حاول مرة أخرى بعد قليل.\n{errs}"
             if wait_msg:
                 await _safe_edit(wait_msg, txt, parse_mode=None)
@@ -1788,9 +1844,7 @@ async def analyze_chart_image(update, context, image_path, candle, trade_time, s
         else:
             await _safe_reply(message, final)
 
-        # التحليل نجح: الآن فقط نحفظ الكاش ونحتسب الاستخدام
-        cache_set(cache_key, final)
-        SubscriptionSystem.increment_usage(user_id, 'chart_analysis_3models')
+        SubscriptionSystem.increment_usage(user_id, ANALYSIS_FEATURE)
         ReferralSystem.add_points(user_id, SystemSettings.get('analysis_points', 1), 'analysis')
         save_analysis_context(user_id, cons.get('reasoning', ''))
 
@@ -1807,7 +1861,6 @@ async def analyze_chart_image(update, context, image_path, candle, trade_time, s
             await _safe_edit(wait_msg, f"❌ خطأ: {str(e)[:100]}", parse_mode=None)
         return None
     finally:
-        # حذف الصورة المضغوطة المؤقتة بأمان
         if compressed and compressed != image_path:
             safe_remove(compressed)
 
@@ -1822,6 +1875,7 @@ async def _post_to_channel(context, symbol, candle, trade_time, cons, session):
                  'SWEEP': '🔄', 'REVERSAL': '🔄'}.get(d, '🟡')
         d_ar = {'BUY': 'شراء', 'SELL': 'بيع', 'BREAKOUT': 'كسر هيكلي',
                 'SWEEP': 'سحب سيولة', 'REVERSAL': 'انعكاس', 'TRAP': 'فخ سيولة'}.get(d, d)
+
         text = (
             f"{emoji} **توصية جديدة - {d_ar}** {emoji}\n"
             f"━━━━━━━━━━━━━━━━━━\n"
@@ -1830,7 +1884,7 @@ async def _post_to_channel(context, symbol, candle, trade_time, cons, session):
             f"🎯 **المدة:** {_duration_text(trade_time)}\n"
             f"🌍 **الجلسة:** {session['session']}\n"
             f"💪 **الثقة:** {cons['confidence']}%\n"
-            f"🤖 **النماذج:** {cons.get('agreeing_count', 0)}/{cons.get('total_models', 3)}\n"
+            f"🤖 **الموديل:** `{SINGLE_MODEL}`\n"
             f"━━━━━━━━━━━━━━━━━━\n"
             f"📍 **الدخول:** `{_fmt_price(cons.get('entry'))}`\n"
             f"🛑 **وقف الخسارة:** `{_fmt_price(cons.get('sl'))}`\n"
