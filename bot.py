@@ -1097,234 +1097,117 @@ def init_all_dbs():
     print("✅ All DBs initialized")
 
 # ============================================
-# [MODIFIED] فرض موديل واحد — تجاهل أي تعريف سابق
+# [AI FORMAT MODE] الذكاء الاصطناعي يبني التنسيق النهائي
+# الكود يمرر النص كما هو — بدون parse/consensus/format
 # ============================================
-MODELS_FOR_ANALYSIS = ["gpt-6-astra"]   # موديل واحد فقط، يُفرض هنا
-SINGLE_MODEL = MODELS_FOR_ANALYSIS[0]   # اختصار
-SINGLE_PROMPT_BUILDER = None            # سيُحدَّد بعد تعريف الدوال
 
-# [MODIFIED] إلغاء الكاش — كل صورة تُحلَّل من جديد
-CACHE_TTL = 0
-
-# [MODIFIED] تعطيل فحص المزود لتوفير استدعاء HTTP إضافي
-# اجعلها True إذا أردت فحص المفتاح قبل كل تحليل
-PROVIDER_HEALTH_CHECK = False
-
-ANALYSIS_FEATURE = "chart_analysis_1model"
-LOW_CONFIDENCE_THRESHOLD = 60
-
-
-DURATION_LABELS = {
-    "قصير (1m-15m)": "سكالبينج سريع (1-15 دقيقة)",
-    "متوسط (4h-Daily)": "سوينج متوسط (4 ساعات - يومي)",
-    "طويل (Weekly-Monthly)": "استثماري طويل (أسبوعي - شهري)",
-}
-
-# قاعدة احترافية مشتركة: الزخم ليس أماناً
-PRO_RISK_RULES = """🛡️ **قاعدة احترافية إلزامية (الزخم ليس أماناً):**
-1. قوة الزخم وحدها لا تعني الأمان. الشموع القوية عند قمة واضحة أو قاع واضح أو قرب مقاومة/دعم مهم غالباً تعني استنفاداً أو فخاً، وليست إشارة دخول.
-2. لا تعتبر الاتجاه آمناً إذا كانت مناطق السيولة لا تدعم الاتجاه (مثال: شراء تحت سيولة بيعية قريبة غير مخترقة، أو بيع فوق سيولة شرائية قريبة غير مخترقة).
-3. الذيل العاكس القوي (فتيل طويل يرفض السعر عند مستوى) دليل على رفض سعري ويرجّح الانعكاس أو سحب السيولة، فاحسب له وزناً كبيراً قبل أي دخول بنفس الاتجاه.
-4. تأكد أن هناك مساحة سعرية كافية حتى الهدف الأول قبل أقرب مستوى معاكس، وإلا خفّض الثقة أو اختر فخ/سحب/انتظار.
-5. القرار مبني على قراءتك المباشرة للصورة (الهيكل، الزخم، السيولة، القمم والقيعان)، وليس على قاعدة جامدة. اختر أي قرار من القائمة بما فيه الاحتفاظ إذا كانت الصورة لا تعطي أفضلية حقيقية.
-"""
-
-# تنسيق الرد النصي المطلوب
-OUTPUT_FORMAT = """📤 **أجب بالتنسيق التالي (ثم سطر JSON في النهاية):**
-
-📊 التحليل الفني المتقدم:
-• بروتوكول الفشل الذاتي: [الصورة صالحة / الصورة غير صالحة - يرجى إرسال صورة أوضح]
-• الوقت على المنصة (المرجع): [الوقت المستخرج من الصورة]
-• حالة الهيكل: [صاعد/هابط/متذبذب] + (توافق 4/4 إطارات: نعم / لا)
-• خريطة السيولة: [أقرب فخ سيولة Inducement] + [مناطق السيولة المستهدفة]
-• الثواني المنقضية: [X] ثانية (نافذة التنفيذ: [داخل/خارج] النافذة الذهبية)
-
-🎯 الإشارة التنفيذية:
-• السعر الحالي: [السعر الدقيق من الشارت]
-• نقطة الدخول المعدلة: [السعر بعد معامل الانزلاق إن وجد - أو نقطة إعادة الاختبار]
-• حالة الشمعة: [مفتوحة / مغلقة] [حمراء 🔴 / خضراء 🟢] - الوقت المتبقي: [الوقت الدقيق من ساعة المنصة]
-• القرار الفني: [شراء 🟢 / بيع 🔴 / كسر هيكلي 💥 / سحب سيولة 🔄 / انعكاس فوري 🔄 / فخ سيولة 🚨 / احتفاظ 🟡]
-• قوة الإشارة: [عالية جدا 💥 / عالية 🔥 / متوسطة ⚡ / ضعيفة ❄️]
-• نقطة الدخول: [السعر الدقيق + شرط الدخول - يفضل إعادة اختبار المستوى]
-• نوع الدخول 🚨: [دخول مباشر / إعادة اختبار / انعكاس فوري]
-• وقت الدخول: [ فوري (Flash) / بعد إغلاق الشمعة الحالية / بعد إعادة اختبار المستوى]
-• الأهداف الربحية:
-  🎯 TP1: [السعر] - [سحب أول سيولة داخلية] - [احتمالية الوصول: عالية/متوسطة/منخفضة]
-  🎯 TP2: [السعر] - [الهدف الرئيسي - منطقة عرض/طلب قوية] - [احتمالية الوصول: عالية/متوسطة/منخفضة]
-  🎯 TP3: [السعر] - [سيولة خارجية أو سد فجوة سعرية] - [احتمالية الوصول: عالية/متوسطة/منخفضة]
-• وقف الخسارة: [السعر] - [مع 3 طبقات حماية]
-• المدة المتوقعة: [عدد الدقائق/الساعات]
-• وقت الذروة المتوقع: [خلال الـ X شموع القادمة / بعد X دقيقة]
-
-⚠️ إدارة المخاطر:
-• مستوى الثقة: [0-100]٪ = [💥/🔥/⚡/🔄/❄️/🚫]
-• نسبة نجاح الصفقة المتوقعة (V8.0): [XX]% - [التقييم: ممتاز/جيد/متوسط/ضعيف]
-• 🚨 تنبيه فخ السيولة: [نشط / غير نشط] - [إذا نشط: تفاصيل التنبيه]
-
-⚠️ **قواعد صارمة:**
-1. استخدم الأرقام الظاهرة في الشارت فقط، ولا تخترع أسعاراً.
-2. اكتب الأرقام بدون رموز عملات (1.0875 وليس $1.0875).
-3. اكتب كل حقل في سطر واحد فقط.
-4. إذا لم تجد رقماً، اكتب "—" بدلاً من تخمينه.
-5. إن كانت الصورة غير صالحة للتحليل، اكتب سطر بروتوكول الفشل الذاتي فقط (الصورة غير صالحة - يرجى إرسال صورة أوضح) ولا تضف سطر JSON.
-"""
-
-JSON_SUFFIX = """
-━━━━━━━━━━━━━━━━━━
-📌 **سطر JSON إلزامي في نهاية الرد:**
-بعد انتهاء التحليل النصي اكتب في آخر الرد سطراً واحداً فقط يحتوي JSON صالحاً، بدون كتل markdown وبدون ``` وبدون أي نص بعده، بهذا الشكل:
-{"decision":"BUY","confidence":78,"success_rate":70,"entry":1.0875,"sl":1.0860,"tp1":1.0890,"tp2":1.0905,"tp3":1.0925,"liquidity_ok":true,"structure":"صاعد","reason":"سبب مختصر"}
-
-قواعد سطر JSON:
-- decision واحدة فقط من: BUY, SELL, HOLD, BREAKOUT, SWEEP, REVERSAL, TRAP
-- confidence و success_rate أرقام من 0 إلى 100 تعبّر عن تقييمك الصادق دون مبالغة.
-- entry, sl, tp1, tp2, tp3 أرقام عشرية من الشارت فقط، واكتب null لأي رقم غير ظاهر.
-- liquidity_ok تكون false إذا كانت مناطق السيولة أو القمم/القيعان أو الذيول لا تدعم الاتجاه.
-- structure واحدة من: صاعد, هابط, متذبذب
-- القرار داخل JSON يجب أن يطابق القرار الفني في التحليل النصي.
-"""
-
-
-def _build_prompt_common(role_title, role_focus, steps, symbol, candle, trade_time,
-                         candles_count, session):
+def _build_prompt(symbol, candle, trade_time, candles_count, session):
+    """بروميت واحد — النموذج يرد بتنسيق جاهز للنشر (تيليجرام + قناة)."""
     duration = DURATION_LABELS.get(trade_time, trade_time)
-    return f"""أنت **{role_title}** — {role_focus}
+
+    return f"""أنت محلل هيكلي منطقي خبير في SMC / Wyckoff / Volume Profile ومدقق فخاخ السيولة. تحليلك دقيق وصادق، لا تجامل، ولا تخترع أرقاماً.
 
 📋 **بيانات الجلسة:**
-- الأصل: {symbol} | الفريم: {candle} | الشموع: {candles_count}
-- المدة: {duration} | الجلسة: {session['session']} ({session['utc_time']}) - {session['volatility']}
+- الأصل: {symbol}
+- الفريم: {candle}
+- نوع الصفقة: {duration}
+- الجلسة: {session['session']} ({session['utc_time']})
+- التقلب: {session['volatility']}
 
-🔍 **منهج القراءة المباشرة للشارت (اعتمد على نظرك للصورة):**
-{steps}
+🔍 **منهج التحليل (اعتمد على نظرك للصورة فقط):**
+1) تحقق من صلاحية الصورة (شموع + أسعار + وقت).
+2) حدّد الهيكل الحقيقي: آخر 3 قمم (HH/HL) مع آخر 3 قيعان (LH/LL).
+3) ارسم خريطة السيولة: BSL / SSL / Inducement / FVG — هل تدعم الاتجاه أم تعاكسه؟
+4) حدّد Order Block النشط وقرب السعر من مستويات مؤسسية.
+5) ميّز الكسر الحقيقي (BOS) من الوهمي وسحب السيولة (Sweep / CHoCH).
+6) قيّم الزخم: استنفادي أم استمراري؟ الذيول = رفض سعري؟
+7) تحقق من المساحة السعرية حتى TP1 قبل أقرب مستوى معاكس — وإلا خفّض الثقة أو انتظر.
+8) لا تجامل السوق: صورة غير واضحة = احتفاظ بثقة منخفضة.
 
-{PRO_RISK_RULES}
-{OUTPUT_FORMAT}
-الآن حلل الشارت المرفق بقراءتك المباشرة، وأعطني الإجابة بالتنسيق أعلاه.
+🛡️ **قواعد احترافية (الزخم ليس أماناً):**
+1. الزخم وحده ليس أماناً — الشموع القوية عند قمة/قاع/مقاومة قد تكون استنفاداً أو فخاً.
+2. لا تعتبر الاتجاه آمناً إذا كانت السيولة لا تدعمه.
+3. الذيل العاكس القوي = رفض سعري → يرجّح الانعكاس أو سحب السيولة.
+4. تأكد من المساحة السعرية حتى TP1 قبل أقرب مستوى معاكس.
+5. القرار من قراءتك للصورة، وليس من قاعدة جامدة.
+6. لا تجامل السوق — إشارة خاطئة أسوأ من احتفاظ صادق.
+
+━━━━━━━━━━━━━━━━━━
+📤 **أجب بالتنسيق التالي حرفياً — النص اللي تكتبه سيُنشر كما هو للمستخدم والقناة:**
+
+🟢/🔴 **توصية Obeida Trading V8.0** 🟢/🔴
+━━━━━━━━━━━━━━━━━━
+💎 **الأصل:** {symbol}
+⏱️ **الفريم:** {candle}
+🎯 **نوع الصفقة:** {duration}
+🌍 **الجلسة:** {session['session']} — {session['volatility']}
+🕐 **الوقت (UTC):** {session['utc_time']}
+🕐 **الوقت على المنصة:** [استخرج الوقت من الشارت — مثال 14:32]
+
+📊 **التحليل الفني:**
+• **بروتوكول الفشل الذاتي:** [الصورة صالحة / الصورة غير صالحة - يرجى إرسال صورة أوضح]
+• **حالة الهيكل:** [صاعد/هابط/متذبذب] + (توافق 4/4 إطارات: نعم / لا)
+• **خريطة السيولة:** [أقرب Inducement] + [BSL/SSL المستهدفة] + [FVG إن وجد]
+• **الثواني المنقضية:** [X] ثانية (نافذة التنفيذ: [داخل/خارج] النافذة الذهبية)
+
+🎯 **الإشارة التنفيذية:**
+• **السعر الحالي:** [السعر الدقيق من الشارت]
+• **نقطة الدخول المعدلة:** [السعر بعد معامل الانزلاق أو نقطة إعادة الاختبار]
+• **حالة الشمعة:** [مفتوحة / مغلقة] [حمراء 🔴 / خضراء 🟢] — الوقت المتبقي: [من ساعة المنصة]
+• **القرار الفني:** [شراء 🟢 / بيع 🔴 / كسر هيكلي 💥 / سحب سيولة 🔄 / انعكاس فوري 🔄 / فخ سيولة 🚨 / احتفاظ 🟡]
+• **قوة الإشارة:** [عالية جدا 💥 / عالية 🔥 / متوسطة ⚡ / ضعيفة ❄️]
+• **نوع الدخول 🚨:** [دخول مباشر / إعادة اختبار / انعكاس فوري]
+• **وقت الدخول:** [فوري (Flash) / بعد إغلاق الشمعة / بعد إعادة اختبار المستوى]
+
+💰 **الأهداف وإدارة المخاطر:**
+• **نقطة الدخول:** [السعر الدقيق] + [R:R إن وُجد]
+• 🎯 **TP1:** [السعر] — [سحب أول سيولة داخلية] — [احتمالية: عالية/متوسطة/منخفضة]
+• 🎯 **TP2:** [السعر] — [الهدف الرئيسي - عرض/طلب قوي] — [احتمالية: عالية/متوسطة/منخفضة]
+• 🎯 **TP3:** [السعر] — [سيولة خارجية أو سد فجوة] — [احتمالية: عالية/متوسطة/منخفضة]
+• 🛑 **وقف الخسارة:** [السعر] — [3 طبقات حماية]
+
+⚠️ **إدارة المخاطر:**
+• **مستوى الثقة:** [0-100]٪ = [💥/🔥/⚡/🔄/❄️/🚫]
+• **نسبة نجاح الصفقة المتوقعة (V8.0):** [XX]% — [ممتاز/جيد/متوسط/ضعيف]
+• 🚨 **تنبيه فخ السيولة:** [نشط / غير نشط] — [إذا نشط: تفاصيل]
+
+⏳ **التوقيت المتوقع:**
+• **المدة المتوقعة:** [عدد الدقائق/الساعات]
+• **وقت الذروة المتوقع:** [خلال X شموع قادمة / بعد X دقيقة]
+
+━━━━━━━━━━━━━━━━━━
+🤖 **الموديل:** `{SINGLE_MODEL}`
+📢 **القناة:** `@ObeidaTrading`
+⚠️ **إدارة رأس المال واجبة**
+
+⚠️ **قواعد صارمة (إلزامية):**
+1. استخدم الأرقام الظاهرة في الشارت فقط — لا تخترع أسعاراً.
+2. اكتب الأرقام بدون رموز عملات (1.0875 وليس $1.0875).
+3. حافظ على التنسيق أعلاه حرفياً — نفس العناوين، نفس الترتيب، نفس الرموز.
+4. إذا لم تجد رقماً، اكتب "—" بدلاً من تخمينه.
+5. إذا كانت الصورة غير صالحة، اكتب سطر "بروتوكول الفشل الذاتي" فقط ولا تكمل التنسيق.
+6. لا تكتب أي شيء خارج التنسيق — لا شرح إضافي، لا JSON، لا حواشي.
+7. النص الذي تكتبه **سيُنشر كما هو** — بدون أي معالجة برمجية بعدك.
 """
 
 
-def _build_prompt_astra(symbol, candle, trade_time, candles_count, session):
-    steps = (
-        "1) تحقق من صلاحية الصورة.\n"
-        "2) قارن HH/HL مع LH/LL في آخر 3 قمم و3 قيعان لتحديد الهيكل الحقيقي.\n"
-        "3) ارسم خريطة السيولة: BSL / SSL / Inducement / FVG وما إذا كانت تدعم الاتجاه أم تعاكسه.\n"
-        "4) حدّد Order Block النشط ومدى قرب السعر من مستويات مؤسسية (Wyckoff / Volume Profile).\n"
-        "5) ميّز الكسر الحقيقي من الكسر الوهمي وسحب السيولة.\n"
-        "6) كن مدققاً منطقياً يمنع فخاخ السيولة، لكن لا تُفرط في الحذر عندما تكون الأفضلية واضحة."
-    )
-    return _build_prompt_common(
-        "المحلل الهيكلي المنطقي V8.0", "خبير SMC / Wyckoff / Volume Profile ومدقق فخاخ السيولة.",
-        steps, symbol, candle, trade_time, candles_count, session)
-
-
-# [MODIFIED] بروميت واحد فقط — لا قائمة بناءات متعددة
-PROMPT_BUILDER = _build_prompt_astra   # البروميت الوحيد المستخدم
+PROMPT_BUILDER = _build_prompt
 
 
 # ============================================
-# [MODIFIED] فحص المزود (اختياري — معطّل افتراضياً)
+# استدعاء الموديل (بدون JSON_SUFFIX — مدمج في البروميت)
 # ============================================
-_provider_health_cache = {'ok': None, 'ts': 0, 'kind': '', 'detail': ''}
-_PROVIDER_HEALTH_TTL = 120
-_last_admin_alert = {'ts': 0, 'kind': ''}
-
-
-def _classify_provider_error(status_code, body_text):
-    body = (body_text or '').lower()
-    if status_code == 403 and ('insufficient' in body or 'balance' in body):
-        return 'balance', 'رصيد مزود الذكاء الاصطناعي غير كافٍ'
-    if status_code == 401:
-        return 'auth', 'مفتاح المزود غير صالح أو منتهي'
-    if status_code == 429:
-        return 'rate', 'تجاوز حد الطلبات لدى المزود'
-    if status_code in (500, 502, 503, 504):
-        return 'server', 'خادم المزود غير متاح مؤقتاً'
-    if status_code == 403:
-        return 'forbidden', 'المزود رفض الطلب (403)'
-    return 'unknown', f'خطأ مزود ({status_code})'
-
-
-def check_provider_health(force=False):
-    global _provider_health_cache
-    now = time.time()
-    if (not force and _provider_health_cache['ok'] is not None
-            and now - _provider_health_cache['ts'] < _PROVIDER_HEALTH_TTL):
-        c = _provider_health_cache
-        return c['ok'], c.get('kind', ''), c['detail']
-    try:
-        r = requests.post(
-            MISTRAL_URL,
-            headers={"Authorization": f"Bearer {MISTRAL_KEY}",
-                     "Content-Type": "application/json"},
-            json={"model": SINGLE_MODEL,
-                  "messages": [{"role": "user", "content": "ping"}],
-                  "max_tokens": 1, "temperature": 0},
-            timeout=20
-        )
-        if r.status_code == 200:
-            _provider_health_cache = {'ok': True, 'ts': now, 'kind': 'ok', 'detail': ''}
-            return True, 'ok', ''
-        kind, detail = _classify_provider_error(r.status_code, r.text)
-        _provider_health_cache = {'ok': False, 'ts': now, 'kind': kind, 'detail': detail}
-        return False, kind, detail
-    except Exception as e:
-        _provider_health_cache = {'ok': False, 'ts': now, 'kind': 'network',
-                                  'detail': str(e)[:120]}
-        return False, 'network', str(e)[:120]
-
-
-USER_MSG_BY_KIND = {
-    'balance': ("⚠️ خدمة التحليل غير متاحة حالياً.\n"
-                "السبب: رصيد مزود الذكاء الاصطناعي غير كافٍ.\n"
-                "تم إبلاغ الإدارة، حاول لاحقاً."),
-    'auth':    ("⚠️ خدمة التحليل غير متاحة حالياً.\n"
-                "السبب: مفتاح المزود غير صالح.\n"
-                "تم إبلاغ الإدارة."),
-    'rate':    ("⏳ المزود مشغول حالياً (تجاوز حد الطلبات).\n"
-                "حاول مرة أخرى بعد دقيقة."),
-    'server':  ("⏳ خادم التحليل غير متاح مؤقتاً.\n"
-                "حاول مرة أخرى بعد قليل."),
-    'network': ("📡 تعذر الاتصال بخادم التحليل.\n"
-                "تحقق من الشبكة وحاول لاحقاً."),
-}
-DEFAULT_PROVIDER_MSG = ("⚠️ خدمة التحليل غير متاحة حالياً.\n"
-                        "تم إبلاغ الإدارة، حاول لاحقاً.")
-
-
-async def _alert_admin_provider(context, kind, detail):
-    global _last_admin_alert
-    now = time.time()
-    if _last_admin_alert['kind'] == kind and now - _last_admin_alert['ts'] < 600:
-        return
-    _last_admin_alert = {'ts': now, 'kind': kind}
-    try:
-        await context.bot.send_message(
-            chat_id=ADMIN_ID,
-            text=(f"🚨 **تعطل مزود التحليل**\n"
-                  f"النوع: `{kind}`\n"
-                  f"التفاصيل: {detail}\n\n"
-                  f"🔧 تحقق من رصيد/مفتاح `MISTRAL_KEY`."),
-            parse_mode="Markdown"
-        )
-    except Exception:
-        pass
-
-
-# ============================================
-# [MODIFIED] استدعاء الموديل الواحد
-# ============================================
-async def _call_model(model, prompt, image_b64, max_tokens=2500):
+async def _call_model(model, prompt, image_b64, max_tokens=3000):
     headers = {
         "Authorization": f"Bearer {MISTRAL_KEY}",
         "Content-Type": "application/json"
     }
-    full_prompt = f"{prompt}\n{JSON_SUFFIX}"
     body = {
         "model": model,
         "messages": [{
             "role": "user",
             "content": [
-                {"type": "text", "text": full_prompt},
+                {"type": "text", "text": prompt},
                 {"type": "image_url",
                  "image_url": {"url": f"data:image/jpeg;base64,{image_b64}"}}
             ]
@@ -1375,379 +1258,18 @@ async def _call_model(model, prompt, image_b64, max_tokens=2500):
             'error': err_msg, 'error_kind': last_kind, 'status': last_status}
 
 
-def _extract_number(text, price_hint=False):
-    if not text:
-        return None
-    s = str(text).strip()
-    s = re.sub(r'[🔴🟢🟡💥🔥⚡❄️🚨🔄🎯📍🛑$€£¥]', ' ', s)
-    patterns = [
-        r'(\d{1,3}(?:,\d{3})+(?:\.\d+)?)',
-        r'(\d+\.\d+)',
-        r'(\d{5,})',
-        r'(\d+)',
-    ]
-    for pat in patterns:
-        m = re.search(pat, s)
-        if m:
-            try:
-                return float(m.group(1).replace(',', ''))
-            except ValueError:
-                continue
-    return None
-
-
-def _to_float(v):
-    if v is None or isinstance(v, bool):
-        return None
-    try:
-        f = float(str(v).replace(',', '').strip())
-        return f if f > 0 else None
-    except (ValueError, TypeError):
-        return None
-
-
-def _map_decision(raw):
-    d = (raw or '').strip().lower()
-    if any(w in d for w in ['لا شراء', 'لا بيع', 'احتفاظ', 'hold', 'انتظار', 'wait']):
-        return 'HOLD'
-    if 'فخ' in d or 'trap' in d: return 'TRAP'
-    if 'سحب سيولة' in d or 'sweep' in d or 'liquidity sweep' in d: return 'SWEEP'
-    if 'كسر هيكلي' in d or 'breakout' in d or 'bos' in d: return 'BREAKOUT'
-    if 'انعكاس' in d or 'reversal' in d or 'choch' in d: return 'REVERSAL'
-    if 'بيع' in d or 'sell' in d: return 'SELL'
-    if 'شراء' in d or 'buy' in d: return 'BUY'
-    return 'HOLD'
-
-
-def _extract_json(text):
-    if not text:
-        return None
-    cleaned = re.sub(r'```(?:json)?', '', text)
-    candidates = []
-    depth = 0
-    start = None
-    for i, ch in enumerate(cleaned):
-        if ch == '{':
-            if depth == 0:
-                start = i
-            depth += 1
-        elif ch == '}' and depth > 0:
-            depth -= 1
-            if depth == 0 and start is not None:
-                candidates.append(cleaned[start:i + 1])
-                start = None
-    for cand in reversed(candidates):
-        if '"decision"' in cand:
-            try:
-                data = json.loads(cand)
-                if isinstance(data, dict):
-                    return data
-            except Exception:
-                continue
-    return None
-
-
-def _validate_price_logic(p):
-    p['price_warning'] = ''
-    d = p.get('decision')
-    entry, sl = p.get('entry'), p.get('sl')
-    tps = [p.get(k) for k in ('tp1', 'tp2', 'tp3') if p.get(k)]
-    if not entry:
-        return p
-    if d == 'BUY':
-        if sl and sl >= entry:
-            p['price_warning'] = 'وقف الخسارة أعلى من الدخول في صفقة شراء'
-        elif tps and all(t <= entry for t in tps):
-            p['price_warning'] = 'كل الأهداف أسفل الدخول في صفقة شراء'
-    elif d == 'SELL':
-        if sl and sl <= entry:
-            p['price_warning'] = 'وقف الخسارة أسفل الدخول في صفقة بيع'
-        elif tps and all(t >= entry for t in tps):
-            p['price_warning'] = 'كل الأهداف أعلى الدخول في صفقة بيع'
-    return p
-
-
-def _parse_response(content):
-    if not content:
-        return {'valid': False, 'decision': 'HOLD', 'confidence': 0}
-
-    text = content.strip()
-    p = {
-        'valid': True, 'image_valid': True, 'platform_time': None,
-        'structure': 'غير محدد', 'timeframe_agreement': False,
-        'liquidity_map': '', 'elapsed': '', 'execution_window': 'خارج',
-        'current_price': None, 'entry': None, 'sl': None,
-        'tp1': None, 'tp2': None, 'tp3': None,
-        'tp1_note': '', 'tp2_note': '', 'tp3_note': '', 'sl_note': '',
-        'decision': 'HOLD', 'decision_raw': '', 'signal_strength': '',
-        'entry_type': '', 'entry_timing': '', 'candle_state': '',
-        'duration_text': '', 'peak_text': '',
-        'confidence': 50, 'success_rate': None,
-        'liquidity_trap': '', 'liquidity_ok': None,
-        'reasoning': '', 'price_warning': '', 'raw': content
-    }
-
-    def grab(pat, default=None):
-        m = re.search(pat, text, re.IGNORECASE)
-        return m.group(1).strip() if m else default
-
-    data = _extract_json(text)
-
-    if data is None:
-        fail_line = grab(r'بروتوكول الفشل الذاتي[^:]*:\s*([^\n]+)', '') or ''
-        if 'غير صالحة' in fail_line and 'الصورة صالحة' not in fail_line:
-            p['valid'] = False
-            p['image_valid'] = False
-            return p
-
-    p['platform_time'] = grab(r'الوقت على المنصة[^:]*:\s*([^\n]+)')
-    p['structure'] = grab(r'حالة الهيكل[^:]*:\s*([^\n+(]+)', 'غير محدد')
-    agree = grab(r'توافق 4/4 إطارات[^:]*:\s*([^\n)]+)', '')
-    p['timeframe_agreement'] = 'نعم' in (agree or '')
-    p['liquidity_map'] = grab(r'خريطة السيولة[^:]*:\s*([^\n]+)', '')
-    p['elapsed'] = grab(r'الثواني المنقضية[^:]*:\s*([^\n]+)', '')
-    p['candle_state'] = grab(r'حالة الشمعة[^:]*:\s*([^\n]+)', '')
-    p['signal_strength'] = (grab(r'قوة الإشارة[^:]*:\s*([^\n]+)', '') or '')
-    p['entry_type'] = grab(r'نوع الدخول[^:]*:\s*([^\n]+)', '')
-    p['entry_timing'] = grab(r'وقت الدخول[^:]*:\s*([^\n]+)', '')
-    p['liquidity_trap'] = grab(r'تنبيه فخ السيولة[^:]*:\s*([^\n]+)', '')
-    p['duration_text'] = grab(r'المدة المتوقعة[^:]*:\s*([^\n]+)', '')
-    p['peak_text'] = grab(r'وقت الذروة المتوقع[^:]*:\s*([^\n]+)', '')
-    p['reasoning'] = p['liquidity_map']
-
-    def note_of(raw):
-        if raw and ' - ' in raw:
-            return raw.split(' - ', 1)[1].strip()
-        return ''
-
-    tp_raw = {k: grab(rf'{k.upper()}[^:]*:\s*([^\n]+)', '') for k in ('tp1', 'tp2', 'tp3')}
-    sl_raw = grab(r'وقف الخسارة[^:]*:\s*([^\n]+)', '')
-    for k in ('tp1', 'tp2', 'tp3'):
-        p[f'{k}_note'] = note_of(tp_raw[k])
-    p['sl_note'] = note_of(sl_raw)
-
-    if data is not None:
-        p['decision_raw'] = str(data.get('decision', 'HOLD'))
-        p['decision'] = _map_decision(p['decision_raw'])
+async def _send_long(message, text, chunk=4000):
+    """إرسال نص طويل مقسم على تيليجرام."""
+    for i in range(0, len(text), chunk):
+        piece = text[i:i+chunk]
         try:
-            p['confidence'] = max(0, min(100, int(float(data.get('confidence', 50)))))
-        except (ValueError, TypeError):
-            p['confidence'] = 50
-        try:
-            if data.get('success_rate') is not None:
-                p['success_rate'] = max(0, min(100, int(float(data.get('success_rate')))))
-        except (ValueError, TypeError):
-            pass
-        for k in ('entry', 'sl', 'tp1', 'tp2', 'tp3'):
-            p[k] = _to_float(data.get(k))
-        p['current_price'] = p['entry']
-        if isinstance(data.get('liquidity_ok'), bool):
-            p['liquidity_ok'] = data['liquidity_ok']
-        if data.get('structure'):
-            p['structure'] = str(data['structure'])
-        if data.get('reason'):
-            p['reasoning'] = str(data['reason'])
-    else:
-        p['current_price'] = _extract_number(grab(r'السعر الحالي[^:]*:\s*([^\n]+)'))
-        p['entry'] = _extract_number(grab(r'نقطة الدخول:\s*([^\n]+)')) or p['current_price']
-        p['decision_raw'] = grab(r'القرار الفني[^:]*:\s*([^\n]+)', 'احتفاظ')
-        p['decision'] = _map_decision(p['decision_raw'])
-        for k in ('tp1', 'tp2', 'tp3'):
-            p[k] = _extract_number(tp_raw[k])
-        p['sl'] = _extract_number(sl_raw)
-
-        c = grab(r'مستوى الثقة[^:]*:\s*(\d+)', '')
-        if c and c.isdigit():
-            p['confidence'] = max(0, min(100, int(c)))
-
-        sr = grab(r'نسبة نجاح الصفقة[^:]*:\s*(\d+)', '')
-        if sr and sr.isdigit():
-            p['success_rate'] = max(0, min(100, int(sr)))
-
-    return _validate_price_logic(p)
-
-
-def _consensus(results):
-    """مع موديل واحد: نأخذ النتيجة مباشرة (لا تصويت)."""
-    valid = [r for r in results if r.get('success') and r.get('parsed', {}).get('valid')]
-
-    if not valid:
-        return {'decision': 'HOLD', 'confidence': 0,
-                'reasoning': 'فشل النموذج', 'votes': {},
-                'models_used': [], 'agreeing_count': 0, 'total_models': 0,
-                'best': {}, 'success_rate': None,
-                'entry': None, 'sl': None,
-                'tp1': None, 'tp2': None, 'tp3': None}
-
-    # [MODIFIED] موديل واحد دائماً
-    r = valid[0]
-    p = r['parsed']
-    return {
-        'decision': p['decision'],
-        'confidence': p.get('confidence', 50) or 0,
-        'success_rate': p.get('success_rate'),
-        'votes': {p['decision']: 1},
-        'entry': p.get('entry'), 'sl': p.get('sl'),
-        'tp1': p.get('tp1'), 'tp2': p.get('tp2'), 'tp3': p.get('tp3'),
-        'best': p, 'best_model': r['model'],
-        'reasoning': f"{r['model']}:{p['decision']}({p.get('confidence', 50)}%)",
-        'models_used': [r['model']],
-        'agreeing_count': 1, 'total_models': 1,
-    }
-
-
-def _fmt_price(p):
-    if p is None:
-        return "—"
-    if p >= 1000:
-        return f"{p:,.2f}"
-    if p >= 1:
-        return f"{p:.4f}"
-    return f"{p:.5f}"
-
-
-def _duration_text(t):
-    return {"قصير (1m-15m)": "5-15 دقيقة",
-            "متوسط (4h-Daily)": "4 ساعات - يومي",
-            "طويل (Weekly-Monthly)": "أسبوعي - شهري"}.get(t, "—")
-
-
-def _md_clean(s, limit=160):
-    if not s:
-        return "—"
-    s = re.sub(r'[*_`\[\]]', '', str(s)).strip()
-    return (s[:limit] + '…') if len(s) > limit else (s or "—")
-
-
-async def _safe_edit(msg, text, parse_mode="Markdown"):
-    try:
-        await msg.edit_text(text, parse_mode=parse_mode)
-        return True
-    except Exception:
-        try:
-            await msg.edit_text(text.replace('*', '').replace('`', ''))
-            return True
+            await message.reply_text(piece, parse_mode="Markdown")
         except Exception:
-            return False
-
-
-async def _safe_reply(message, text, parse_mode="Markdown", **kwargs):
-    try:
-        return await message.reply_text(text, parse_mode=parse_mode, **kwargs)
-    except Exception:
-        try:
-            return await message.reply_text(text.replace('*', '').replace('`', ''), **kwargs)
-        except Exception:
-            return None
-
-
-def _format_final(symbol, candle, trade_time, candles_count, session, cons, results):
-    d = cons['decision']
-    dec_ar = {'BUY': 'شراء 🟢', 'SELL': 'بيع 🔴', 'HOLD': 'احتفاظ 🟡',
-              'BREAKOUT': 'كسر هيكلي 💥', 'SWEEP': 'سحب سيولة 🔄',
-              'REVERSAL': 'انعكاس فوري 🔄', 'TRAP': 'فخ سيولة 🚨'}.get(d, 'احتفاظ 🟡')
-
-    conf = cons['confidence']
-    if conf >= 90:
-        strength, se = 'عالية جدا', '💥'
-    elif conf >= 75:
-        strength, se = 'عالية', '🔥'
-    elif conf >= 60:
-        strength, se = 'متوسطة', '⚡'
-    else:
-        strength, se = 'ضعيفة', '❄️'
-
-    votes = cons.get('votes', {})
-    vote_str = " | ".join([f"{k}:{v}" for k, v in votes.items() if v > 0])
-
-    best = cons.get('best') or {}
-    structure = _md_clean(best.get('structure'), 40)
-    agree = 'نعم' if best.get('timeframe_agreement') else 'لا'
-    platform_time = _md_clean(best.get('platform_time') or session['utc_time'], 40)
-    liquidity = _md_clean(best.get('liquidity_map'), 120)
-    elapsed = _md_clean(best.get('elapsed'), 60)
-    candle_state = _md_clean(best.get('candle_state'), 80)
-    entry_type = _md_clean(best.get('entry_type'), 40)
-    entry_timing = _md_clean(best.get('entry_timing'), 60)
-    duration_txt = _md_clean(best.get('duration_text') or _duration_text(trade_time), 60)
-    peak_txt = _md_clean(best.get('peak_text'), 60)
-
-    entry = cons.get('entry')
-    sl = cons.get('sl')
-    tp1, tp2, tp3 = cons.get('tp1'), cons.get('tp2'), cons.get('tp3')
-
-    rr_text = ''
-    if entry and sl and tp1:
-        risk = abs(entry - sl)
-        reward = abs(tp1 - entry)
-        if risk > 0:
-            rr_text = f" (R:R ≈ 1:{reward / risk:.2f})"
-
-    def level(label, price, note):
-        extra = f" - {_md_clean(note, 90)}" if note else ""
-        return f"{label} {_fmt_price(price)}{extra}"
-
-    trap_raw = best.get('liquidity_trap') or ''
-    trap_active = (d == 'TRAP') or ('نشط' in trap_raw and 'غير نشط' not in trap_raw)
-    liq_ok = best.get('liquidity_ok')
-    sr = cons.get('success_rate')
-    sr_txt = f"{sr}%" if sr is not None else f"{conf}%"
-
-    lines = []
-    if conf < LOW_CONFIDENCE_THRESHOLD:
-        lines.append("⚠️ **ثقة منخفضة — توصية غير مؤكدة، راجع الشارت يدوياً**")
-        lines.append("")
-
-    lines += [
-        "📊 التحليل الفني المتقدم:",
-        "• بروتوكول الفشل الذاتي: الصورة صالحة",
-        f"• الوقت على المنصة (المرجع): {platform_time}",
-        f"• حالة الهيكل: {structure} + (توافق 4/4 إطارات: {agree})",
-        f"• خريطة السيولة: {liquidity}",
-        f"• الثواني المنقضية: {elapsed}",
-        "",
-        "🎯 الإشارة التنفيذية:",
-        f"• السعر الحالي: {_fmt_price(best.get('current_price') or entry)}",
-        f"• نقطة الدخول المعدلة: {_fmt_price(entry)}",
-        f"• حالة الشمعة: {candle_state}",
-        f"• القرار الفني: {dec_ar}",
-        f"• قوة الإشارة: {strength} {se}",
-        f"• نقطة الدخول: {_fmt_price(entry)}{rr_text}",
-        f"• نوع الدخول 🚨: {entry_type}",
-        f"• وقت الدخول: {entry_timing}",
-        "• الأهداف الربحية:",
-        "  🎯 " + level("TP1:", tp1, best.get('tp1_note')),
-        "  🎯 " + level("TP2:", tp2, best.get('tp2_note')),
-        "  🎯 " + level("TP3:", tp3, best.get('tp3_note')),
-        "• " + level("وقف الخسارة:", sl, best.get('sl_note')),
-        f"• المدة المتوقعة: {duration_txt}",
-        f"• وقت الذروة المتوقع: {peak_txt}",
-        "",
-        "⚠️ إدارة المخاطر:",
-        f"• مستوى الثقة: {conf}٪ = {se}",
-        f"• نسبة نجاح الصفقة المتوقعة (V8.0): {sr_txt}",
-        f"• 🚨 تنبيه فخ السيولة: {'نشط' if trap_active else 'غير نشط'}",
-    ]
-    if liq_ok is False:
-        lines.append("• ⚠️ السيولة/القمم/الذيول لا تدعم الاتجاه بشكل كامل - خفّض الحجم")
-    if best.get('price_warning'):
-        lines.append(f"• ⚠️ تنبيه منطق الأسعار: {_md_clean(best['price_warning'], 80)}")
-    if best.get('reasoning'):
-        lines.append(f"• 🧠 السبب: {_md_clean(best['reasoning'], 160)}")
-
-    lines += [
-        "",
-        "━━━━━━━━━━━━━━━━━━",
-        f"🤖 **الموديل:** `{SINGLE_MODEL}` | القرار: {vote_str}",
-        f"🧮 **التفصيل:** {_md_clean(cons.get('reasoning'), 200)}",
-        f"📊 **الجلسة:** {session['session']} ({session['volatility']})",
-        f"⚙️ **الفريم:** {candle} | **الشموع:** {candles_count}",
-    ]
-    return "\n".join(lines)
+            await message.reply_text(piece)
 
 
 # ============================================
-# [MODIFIED] تحليل صورة — استدعاء واحد فقط
+# التحليل — النموذج يرد بالتنسيق النهائي
 # ============================================
 async def analyze_chart_image(update, context, image_path, candle, trade_time, symbol,
                                candles_count=100, send_wait=True):
@@ -1755,38 +1277,25 @@ async def analyze_chart_image(update, context, image_path, candle, trade_time, s
     wait_msg = None
     compressed = None
     message = update.effective_message
+
     try:
         if send_wait:
             wait_msg = await message.reply_text(
-                "🧠 **جاري تحليل الشارت...**\n"
-                "⏳ 8-15 ثانية"
+                "🧠 **جاري تحليل الشارت...**\n⏳ 8-15 ثانية"
             )
 
+        # فحص الاشتراك
         if user_id != ADMIN_ID:
             sub_ok, _, _ = SubscriptionSystem.check_subscription(user_id)
-            if not sub_ok:
-                if SystemSettings.get('analysis_requires_subscription', 1) == 1:
-                    txt = ("⚠️ التحليل للمشتركين فقط.\n\n"
-                           "🔑 فعّل اشتراكك: /activate")
-                    if wait_msg:
-                        await _safe_edit(wait_msg, txt, parse_mode=None)
-                    else:
-                        await message.reply_text(txt)
-                    return None
-
-        # [MODIFIED] فحص المزود اختياري فقط
-        if PROVIDER_HEALTH_CHECK:
-            loop = asyncio.get_running_loop()
-            healthy, kind, detail = await loop.run_in_executor(None, check_provider_health)
-            if not healthy:
-                txt = USER_MSG_BY_KIND.get(kind, DEFAULT_PROVIDER_MSG)
+            if not sub_ok and SystemSettings.get('analysis_requires_subscription', 1) == 1:
+                txt = "⚠️ التحليل للمشتركين فقط.\n\n🔑 فعّل اشتراكك: /activate"
                 if wait_msg:
                     await _safe_edit(wait_msg, txt, parse_mode=None)
                 else:
                     await message.reply_text(txt)
-                await _alert_admin_provider(context, kind, detail)
                 return None
 
+        # ضغط + ترميز
         compressed = compress_image(image_path)
         b64 = encode_image(compressed)
         if not b64:
@@ -1797,63 +1306,60 @@ async def analyze_chart_image(update, context, image_path, candle, trade_time, s
                 await message.reply_text(txt)
             return None
 
-        # [MODIFIED] لا كاش — كل صورة تُحلَّل مباشرة
+        # البروميت + الاستدعاء
         session = get_market_session(user_id)
-
-        # [MODIFIED] استدعاء واحد فقط — لا حلقة، لا قائمة
         prompt = PROMPT_BUILDER(symbol, candle, trade_time, candles_count, session)
         result = await _call_model(SINGLE_MODEL, prompt, b64)
-        processed = []
-        if result.get('success'):
-            result['parsed'] = _parse_response(result['content'])
-            processed.append(result)
-        else:
-            processed.append(result)
 
-        valid = [r for r in processed if r.get('success') and r.get('parsed', {}).get('valid')]
-
-        if not valid:
-            provider_fails = [r for r in processed
-                              if not r.get('success')
-                              and r.get('error_kind') in
-                              ('balance', 'auth', 'rate', 'server', 'network')]
-            if provider_fails:
-                kinds = [r.get('error_kind') for r in provider_fails]
-                top_kind = kinds[0] if kinds else 'unknown'
-                txt = USER_MSG_BY_KIND.get(top_kind, DEFAULT_PROVIDER_MSG)
-                errs = str(provider_fails[0].get('error', ''))[:120]
-                await _alert_admin_provider(context, top_kind, errs)
-            elif processed[0].get('success'):
-                txt = ("⚠️ الصورة غير صالحة للتحليل.\n"
-                       "يرجى إرسال لقطة أوضح للشارت تظهر فيها الشموع والأسعار والوقت.")
-            else:
-                errs = str(processed[0].get('error', ''))[:100]
-                txt = f"❌ تعذر إكمال التحليل حالياً. حاول مرة أخرى بعد قليل.\n{errs}"
+        if not result.get('success'):
+            kind = result.get('error_kind', 'unknown')
+            txt = USER_MSG_BY_KIND.get(kind, DEFAULT_PROVIDER_MSG)
             if wait_msg:
                 await _safe_edit(wait_msg, txt, parse_mode=None)
             else:
                 await message.reply_text(txt)
+            await _alert_admin_provider(context, kind, result.get('error', ''))
             return None
 
-        cons = _consensus(processed)
-        final = _format_final(symbol, candle, trade_time, candles_count,
-                              session, cons, processed)
+        # ⬇️ النص الخام كما رجّعه النموذج — بدون أي معالجة
+        raw = result['content']
 
+        # إرسال للمستخدم
         if wait_msg:
-            await _safe_edit(wait_msg, final)
+            # تعديل رسالة الانتظار بأول 4000 حرف
+            try:
+                await wait_msg.edit_text(raw[:4000], parse_mode="Markdown")
+                for i in range(4000, len(raw), 4000):
+                    await message.reply_text(raw[i:i+4000], parse_mode="Markdown")
+            except Exception:
+                await _send_long(message, raw)
         else:
-            await _safe_reply(message, final)
+            await _send_long(message, raw)
 
+        # عدّادات فقط — بدون أي parsing
         SubscriptionSystem.increment_usage(user_id, ANALYSIS_FEATURE)
-        ReferralSystem.add_points(user_id, SystemSettings.get('analysis_points', 1), 'analysis')
-        save_analysis_context(user_id, cons.get('reasoning', ''))
+        ReferralSystem.add_points(
+            user_id, SystemSettings.get('analysis_points', 1), 'analysis'
+        )
 
+        # نشر القناة — نفس النص حرفياً (إذا مفعل)
         if SystemSettings.get('channel_auto_post', 1) == 1:
-            min_c = SystemSettings.get('channel_min_confidence', 85)
-            if cons['confidence'] >= min_c and cons['decision'] not in ('HOLD', 'INVALID'):
-                await _post_to_channel(context, symbol, candle, trade_time, cons, session)
+            channel = ChannelSettings.get('main')
+            if channel:
+                try:
+                    await context.bot.send_message(
+                        chat_id=channel, text=raw[:4000], parse_mode="Markdown"
+                    )
+                    if len(raw) > 4000:
+                        await context.bot.send_message(
+                            chat_id=channel, text=raw[4000:8000], parse_mode="Markdown"
+                        )
+                    print(f"✅ نشرت للقناة: {symbol}")
+                except Exception as e:
+                    print(f"⚠️ نشر القناة: {e}")
 
-        return final
+        return raw
+
     except Exception as e:
         print(f"❌ {e}")
         traceback.print_exc()
@@ -1863,44 +1369,6 @@ async def analyze_chart_image(update, context, image_path, candle, trade_time, s
     finally:
         if compressed and compressed != image_path:
             safe_remove(compressed)
-
-
-async def _post_to_channel(context, symbol, candle, trade_time, cons, session):
-    try:
-        channel = ChannelSettings.get('main')
-        if not channel:
-            return
-        d = cons['decision']
-        emoji = {'BUY': '🟢', 'SELL': '🔴', 'BREAKOUT': '💥',
-                 'SWEEP': '🔄', 'REVERSAL': '🔄'}.get(d, '🟡')
-        d_ar = {'BUY': 'شراء', 'SELL': 'بيع', 'BREAKOUT': 'كسر هيكلي',
-                'SWEEP': 'سحب سيولة', 'REVERSAL': 'انعكاس', 'TRAP': 'فخ سيولة'}.get(d, d)
-
-        text = (
-            f"{emoji} **توصية جديدة - {d_ar}** {emoji}\n"
-            f"━━━━━━━━━━━━━━━━━━\n"
-            f"💎 **الأصل:** `{symbol}`\n"
-            f"⏱️ **الفريم:** {candle}\n"
-            f"🎯 **المدة:** {_duration_text(trade_time)}\n"
-            f"🌍 **الجلسة:** {session['session']}\n"
-            f"💪 **الثقة:** {cons['confidence']}%\n"
-            f"🤖 **الموديل:** `{SINGLE_MODEL}`\n"
-            f"━━━━━━━━━━━━━━━━━━\n"
-            f"📍 **الدخول:** `{_fmt_price(cons.get('entry'))}`\n"
-            f"🛑 **وقف الخسارة:** `{_fmt_price(cons.get('sl'))}`\n"
-            f"🎯 **الهدف 1:** `{_fmt_price(cons.get('tp1'))}`\n"
-            f"🎯 **الهدف 2:** `{_fmt_price(cons.get('tp2'))}`\n"
-            f"🎯 **الهدف 3:** `{_fmt_price(cons.get('tp3'))}`\n"
-            f"━━━━━━━━━━━━━━━━━━\n"
-            f"🕐 **الوقت:** {session['utc_time']}\n"
-            f"📢 {channel}\n"
-            f"⚠️ إدارة رأس المال واجبة"
-        )
-        await context.bot.send_message(chat_id=channel, text=text, parse_mode="Markdown")
-        print(f"✅ نشرت: {symbol} {d}")
-    except Exception as e:
-        print(f"⚠️ نشر: {e}")
-
 
 # ============================================
 # الأزرار أونلاين (TradingView)
