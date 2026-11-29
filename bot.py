@@ -313,12 +313,12 @@ class ActivationCodes:
         for _ in range(2):
             parts.append(''.join(random.choices(string.ascii_uppercase + string.digits, k=4)))
         code = '-'.join(parts)
-        
+
         duration = ActivationCodes.SUBSCRIPTION_TYPES[sub_type]['duration']
         expires_at = None
         if expires_days:
             expires_at = (datetime.now() + timedelta(days=expires_days)).isoformat()
-        
+
         with db_conn() as c:
             cur = c.cursor()
             try:
@@ -346,14 +346,14 @@ class ActivationCodes:
             row = cur.fetchone()
             if not row:
                 return False, "❌ كود غير موجود", None
-            
+
             # row: code, sub_type, duration, used_by, used_at, created_by, created_at, expires_at, assigned_to, notes
             (c_code, sub_type, duration, used_by, used_at, created_by,
              created_at, expires_at, assigned_to, notes) = row
-            
+
             if used_by is not None:
                 return False, "❌ الكود مستخدم مسبقاً", None
-            
+
             # تحقق من انتهاء صلاحية الكود
             if expires_at:
                 try:
@@ -361,19 +361,21 @@ class ActivationCodes:
                         return False, "❌ انتهت صلاحية الكود", None
                 except Exception:
                     pass
-            
+
             # تحقق من مخصص لمستخدم
             if assigned_to and assigned_to != user_id:
                 return False, "❌ الكود مخصص لمستخدم آخر", None
-            
-            # استخدم الكود
+
+            # استخدم الكود (شرط used_by IS NULL يمنع الاستخدام المزدوج)
             cur.execute('''
                 UPDATE activation_codes
                 SET used_by = ?, used_at = CURRENT_TIMESTAMP
-                WHERE code = ?
+                WHERE code = ? AND used_by IS NULL
             ''', (user_id, code))
+            if cur.rowcount == 0:
+                return False, "❌ الكود مستخدم مسبقاً", None
             c.commit()
-            
+
             return True, "✅ تم التفعيل", {
                 'sub_type': sub_type, 'duration': duration
             }
@@ -463,11 +465,11 @@ class ReferralSystem:
                     (referrer_id, referred_id)
                 )
                 c.commit()
-                points = SystemSettings.get('referral_points', 10)
-                ReferralSystem.add_points(referrer_id, points, f"إحالة {referred_id}")
-                return True
             except sqlite3.IntegrityError:
                 return False
+        points = SystemSettings.get('referral_points', 10)
+        ReferralSystem.add_points(referrer_id, points, f"إحالة {referred_id}")
+        return True
 
     @staticmethod
     def get_referral_count(user_id):
@@ -619,11 +621,11 @@ class SubscriptionSystem:
         }
         if sub_type not in types:
             return False, "نوع غير صالح"
-        
+
         dur = duration_seconds if duration_seconds is not None else types[sub_type]['dur']
         start = datetime.now()
         end = None if dur < 0 else start + timedelta(seconds=dur)
-        
+
         with db_conn(SUBSCRIPTION_DB_NAME) as c:
             cur = c.cursor()
             cur.execute("SELECT user_id FROM users WHERE user_id = ?", (user_id,))
@@ -640,7 +642,7 @@ class SubscriptionSystem:
             ''', (user_id, sub_type, types[sub_type]['name'],
                   start.isoformat(), end.isoformat() if end else None, added_by))
             c.commit()
-        
+
         SubscriptionSystem._sync_main(user_id, end.isoformat() if end else None)
         return True, {'name': types[sub_type]['name'], 'end': end.isoformat() if end else None}
 
@@ -827,8 +829,9 @@ rate_limiter = RateLimiter()
 
 
 # ============================================
-# Cache للتحليل
+# Cache للتحليل (يُحفظ فقط بعد نجاح التحليل)
 # ============================================
+CACHE_TTL = 300  # 5 دقائق
 analysis_cache = {}  # {key: {'result': ..., 'timestamp': ...}}
 cache_lock = threading.Lock()
 
@@ -836,14 +839,21 @@ cache_lock = threading.Lock()
 def cache_get(key):
     with cache_lock:
         item = analysis_cache.get(key)
-        if item and time.time() - item['timestamp'] < 300:  # 5 دقائق
+        if item and time.time() - item['timestamp'] < CACHE_TTL:
             return item['result']
+        if item:
+            analysis_cache.pop(key, None)
         return None
 
 
 def cache_set(key, result):
+    now = time.time()
     with cache_lock:
-        analysis_cache[key] = {'result': result, 'timestamp': time.time()}
+        # تنظيف المدخلات المنتهية لمنع تضخم الذاكرة
+        expired = [k for k, v in analysis_cache.items() if now - v['timestamp'] >= CACHE_TTL]
+        for k in expired:
+            analysis_cache.pop(k, None)
+        analysis_cache[key] = {'result': result, 'timestamp': now}
 
 
 # ============================================
@@ -861,8 +871,11 @@ def compress_image(path, max_size=MAX_IMAGE_SIZE, quality=IMAGE_QUALITY):
                     img = bg
                 else:
                     img = img.convert('RGB')
+            elif img.mode != 'RGB':
+                img = img.convert('RGB')
             img.thumbnail(max_size, Image.Resampling.LANCZOS)
-            out = path.replace('.jpg', '_c.jpg').replace('.png', '_c.jpg')
+            base, _ext = os.path.splitext(path)
+            out = f"{base}_c.jpg"
             img.save(out, 'JPEG', quality=quality, optimize=True)
             return out
     except Exception as e:
@@ -876,6 +889,15 @@ def encode_image(path):
             return base64.b64encode(f.read()).decode()
     except Exception:
         return None
+
+
+def safe_remove(path):
+    """حذف ملف مؤقت بأمان دون رفع أخطاء"""
+    try:
+        if path and os.path.exists(path):
+            os.remove(path)
+    except Exception:
+        pass
 
 
 # ============================================
@@ -906,7 +928,7 @@ def get_market_session(user_id=None):
             main, vol = "طوكيو/آسيا", "منخفضة 📉"
         else:
             main, vol = "سيدني", "منخفضة 💤"
-        
+
         tz = pytz.timezone(get_user_timezone(user_id) if user_id else 'Asia/Gaza')
         local = datetime.now(tz)
         return {
@@ -924,6 +946,8 @@ def get_market_session(user_id=None):
 # إعدادات المستخدم
 # ============================================
 def save_user_setting(user_id, col, val):
+    if col not in ("candle", "trade_time", "chat_context", "country_timezone"):
+        raise ValueError("عمود غير مسموح")
     with db_conn() as c:
         cur = c.cursor()
         cur.execute("SELECT user_id FROM users WHERE user_id = ?", (user_id,))
@@ -965,9 +989,18 @@ def save_analysis_context(user_id, text):
 # ============================================
 # سحب الشارت من TradingView
 # ============================================
+def resolve_tradingview_symbol(symbol):
+    """يحوّل اسم الأصل إلى رمز TradingView مع اشتقاق ذكي للرموز غير المعروفة"""
+    tv = TRADINGVIEW_SYMBOLS.get(symbol)
+    if tv:
+        return tv
+    base = re.sub(r'\(.*?\)', '', symbol).replace('/', '').replace(' ', '').upper()
+    return f"FX:{base}" if base else "FX:EURUSD"
+
+
 def download_chart(symbol, candle="M1"):
     try:
-        tv = TRADINGVIEW_SYMBOLS.get(symbol, "FX:EURUSD")
+        tv = resolve_tradingview_symbol(symbol)
         interval_map = {"S5":"5S","S10":"10S","S15":"15S","S30":"30S",
                         "M1":"1","M2":"2","M3":"3","M5":"5","M10":"10",
                         "M15":"15","M30":"30","H1":"60","H4":"240","D1":"D"}
@@ -1054,7 +1087,7 @@ def init_all_dbs():
                 VALUES (?, 'Admin', 1, 'Asia/Gaza')
             ''', (ADMIN_ID,))
         c.commit()
-    
+
     SystemSettings.init_db()
     ChannelSettings.init_db()
     ActivationCodes.init_db()
@@ -1064,207 +1097,138 @@ def init_all_dbs():
     print("✅ All DBs initialized")
 
 # ============================================
-# برومبتات التحليل الثلاثي
+# برومبتات التحليل الثلاثي (قراءة مباشرة بالذكاء الاصطناعي)
 # ============================================
-def _build_prompt_sol(symbol, candle, trade_time, candles_count, session):
-    duration = {
-        "قصير (1m-15m)": "سكالبينج سريع (1-15 دقيقة)",
-        "متوسط (4h-Daily)": "سوينج متوسط (4 ساعات - يومي)",
-        "طويل (Weekly-Monthly)": "استثماري طويل (أسبوعي - شهري)"
-    }.get(trade_time, trade_time)
+DURATION_LABELS = {
+    "قصير (1m-15m)": "سكالبينج سريع (1-15 دقيقة)",
+    "متوسط (4h-Daily)": "سوينج متوسط (4 ساعات - يومي)",
+    "طويل (Weekly-Monthly)": "استثماري طويل (أسبوعي - شهري)",
+}
 
-    return f"""أنت **المحلل البصري الهجومي V8.0** — خبير استخراج البيانات من صور الشارت بدقة بكسل.
+# قاعدة احترافية مشتركة: الزخم ليس أماناً
+PRO_RISK_RULES = """🛡️ **قاعدة احترافية إلزامية (الزخم ليس أماناً):**
+1. قوة الزخم وحدها لا تعني الأمان. الشموع القوية عند قمة واضحة أو قاع واضح أو قرب مقاومة/دعم مهم غالباً تعني استنفاداً أو فخاً، وليست إشارة دخول.
+2. لا تعتبر الاتجاه آمناً إذا كانت مناطق السيولة لا تدعم الاتجاه (مثال: شراء تحت سيولة بيعية قريبة غير مخترقة، أو بيع فوق سيولة شرائية قريبة غير مخترقة).
+3. الذيل العاكس القوي (فتيل طويل يرفض السعر عند مستوى) دليل على رفض سعري ويرجّح الانعكاس أو سحب السيولة، فاحسب له وزناً كبيراً قبل أي دخول بنفس الاتجاه.
+4. تأكد أن هناك مساحة سعرية كافية حتى الهدف الأول قبل أقرب مستوى معاكس، وإلا خفّض الثقة أو اختر فخ/سحب/انتظار.
+5. القرار مبني على قراءتك المباشرة للصورة (الهيكل، الزخم، السيولة، القمم والقيعان)، وليس على قاعدة جامدة. اختر أي قرار من القائمة بما فيه الاحتفاظ إذا كانت الصورة لا تعطي أفضلية حقيقية.
+"""
+
+# تنسيق الرد النصي المطلوب (ثابت لكل النماذج)
+OUTPUT_FORMAT = """📤 **أجب بالتنسيق التالي (ثم سطر JSON في النهاية):**
+
+📊 التحليل الفني المتقدم:
+• بروتوكول الفشل الذاتي: [الصورة صالحة / الصورة غير صالحة - يرجى إرسال صورة أوضح]
+• الوقت على المنصة (المرجع): [الوقت المستخرج من الصورة]
+• حالة الهيكل: [صاعد/هابط/متذبذب] + (توافق 4/4 إطارات: نعم / لا)
+• خريطة السيولة: [أقرب فخ سيولة Inducement] + [مناطق السيولة المستهدفة]
+• الثواني المنقضية: [X] ثانية (نافذة التنفيذ: [داخل/خارج] النافذة الذهبية)
+
+🎯 الإشارة التنفيذية:
+• السعر الحالي: [السعر الدقيق من الشارت]
+• نقطة الدخول المعدلة: [السعر بعد معامل الانزلاق إن وجد - أو نقطة إعادة الاختبار]
+• حالة الشمعة: [مفتوحة / مغلقة] [حمراء 🔴 / خضراء 🟢] - الوقت المتبقي: [الوقت الدقيق من ساعة المنصة]
+• القرار الفني: [شراء 🟢 / بيع 🔴 / كسر هيكلي 💥 / سحب سيولة 🔄 / انعكاس فوري 🔄 / فخ سيولة 🚨 / احتفاظ 🟡]
+• قوة الإشارة: [عالية جدا 💥 / عالية 🔥 / متوسطة ⚡ / ضعيفة ❄️]
+• نقطة الدخول: [السعر الدقيق + شرط الدخول - يفضل إعادة اختبار المستوى]
+• نوع الدخول 🚨: [دخول مباشر / إعادة اختبار / انعكاس فوري]
+• وقت الدخول: [ فوري (Flash) / بعد إغلاق الشمعة الحالية / بعد إعادة اختبار المستوى]
+• الأهداف الربحية:
+  🎯 TP1: [السعر] - [سحب أول سيولة داخلية] - [احتمالية الوصول: عالية/متوسطة/منخفضة]
+  🎯 TP2: [السعر] - [الهدف الرئيسي - منطقة عرض/طلب قوية] - [احتمالية الوصول: عالية/متوسطة/منخفضة]
+  🎯 TP3: [السعر] - [سيولة خارجية أو سد فجوة سعرية] - [احتمالية الوصول: عالية/متوسطة/منخفضة]
+• وقف الخسارة: [السعر] - [مع 3 طبقات حماية]
+• المدة المتوقعة: [عدد الدقائق/الساعات]
+• وقت الذروة المتوقع: [خلال الـ X شموع القادمة / بعد X دقيقة]
+
+⚠️ إدارة المخاطر:
+• مستوى الثقة: [0-100]٪ = [💥/🔥/⚡/🔄/❄️/🚫]
+• نسبة نجاح الصفقة المتوقعة (V8.0): [XX]% - [التقييم: ممتاز/جيد/متوسط/ضعيف]
+• 🚨 تنبيه فخ السيولة: [نشط / غير نشط] - [إذا نشط: تفاصيل التنبيه]
+
+⚠️ **قواعد صارمة:**
+1. استخدم الأرقام الظاهرة في الشارت فقط، ولا تخترع أسعاراً.
+2. اكتب الأرقام بدون رموز عملات (1.0875 وليس $1.0875).
+3. اكتب كل حقل في سطر واحد فقط.
+4. إذا لم تجد رقماً، اكتب "—" بدلاً من تخمينه.
+5. إن كانت الصورة غير صالحة للتحليل، اكتب سطر بروتوكول الفشل الذاتي فقط (الصورة غير صالحة - يرجى إرسال صورة أوضح) ولا تضف سطر JSON.
+"""
+
+# ملحق JSON الإلزامي: يُلحق بنهاية كل prompt عبر _call_model
+JSON_SUFFIX = """
+━━━━━━━━━━━━━━━━━━
+📌 **سطر JSON إلزامي في نهاية الرد:**
+بعد انتهاء التحليل النصي اكتب في آخر الرد سطراً واحداً فقط يحتوي JSON صالحاً، بدون كتل markdown وبدون ``` وبدون أي نص بعده، بهذا الشكل:
+{"decision":"BUY","confidence":78,"success_rate":70,"entry":1.0875,"sl":1.0860,"tp1":1.0890,"tp2":1.0905,"tp3":1.0925,"liquidity_ok":true,"structure":"صاعد","reason":"سبب مختصر"}
+
+قواعد سطر JSON:
+- decision واحدة فقط من: BUY, SELL, HOLD, BREAKOUT, SWEEP, REVERSAL, TRAP
+- confidence و success_rate أرقام من 0 إلى 100 تعبّر عن تقييمك الصادق دون مبالغة.
+- entry, sl, tp1, tp2, tp3 أرقام عشرية من الشارت فقط، واكتب null لأي رقم غير ظاهر.
+- liquidity_ok تكون false إذا كانت مناطق السيولة أو القمم/القيعان أو الذيول لا تدعم الاتجاه.
+- structure واحدة من: صاعد, هابط, متذبذب
+- القرار داخل JSON يجب أن يطابق القرار الفني في التحليل النصي.
+"""
+
+
+def _build_prompt_common(role_title, role_focus, steps, symbol, candle, trade_time,
+                         candles_count, session):
+    duration = DURATION_LABELS.get(trade_time, trade_time)
+    return f"""أنت **{role_title}** — {role_focus}
 
 📋 **بيانات الجلسة:**
 - الأصل: {symbol} | الفريم: {candle} | الشموع: {candles_count}
 - المدة: {duration} | الجلسة: {session['session']} ({session['utc_time']}) - {session['volatility']}
 
-🎯 **دورك:** وكيل شراء/بيع — إذا وُجد اتجاه ≥55%، **يجب** إعطاء قرار.
-"احتفاظ" مسموح فقط إذا: 3 شموع دوجي متتالية + لا كسر + لا ارتداد.
+🔍 **منهج القراءة المباشرة للشارت (اعتمد على نظرك للصورة):**
+{steps}
 
-🔍 **الفحص بالترتيب:**
-1) صورة صالحة؟ إذا لا → `• بروتوكول الفشل الذاتي: الصورة غير صالحة - يرجى إرسال صورة أوضح` وتوقف
-2) استخراج: السعر الحالي، وقت المنصة، أعلى قمة/أدنى قاع
-3) الهيكل: BOS/CHoCH/OB/FVG
-4) الزخم: جسم آخر 3 شموع >60% = قوي
-5) الثواني المنقضية: 10-40 = داخل النافذة الذهبية
-6) القرار: صاعد+زخم+كسر = شراء 🟢 | هابط+زخم+كسر = بيع 🔴 | قمة/قاع+ذيل = فخ 🚨
-
-📤 **أجب بالتنسيق التالي حرفياً فقط:**
-
-📊 التحليل الفني المتقدم:
-• بروتوكول الفشل الذاتي: [الصورة صالحة / الصورة غير صالحة - يرجى إرسال صورة أوضح]
-• الوقت على المنصة (المرجع): [الوقت المستخرج من الصورة]
-• حالة الهيكل: [صاعد/هابط/متذبذب] + (توافق 4/4 إطارات: نعم / لا)
-• خريطة السيولة: [أقرب فخ سيولة Inducement] + [مناطق السيولة المستهدفة]
-• الثواني المنقضية: [X] ثانية (نافذة التنفيذ: [داخل/خارج] النافذة الذهبية)
-
-🎯 الإشارة التنفيذية:
-• السعر الحالي: [السعر الدقيق من الشارت]
-• نقطة الدخول المعدلة: [السعر بعد معامل الانزلاق إن وجد - أو نقطة إعادة الاختبار]
-• حالة الشمعة: [مفتوحة / مغلقة] [حمراء 🔴 / خضراء 🟢] - الوقت المتبقي: [الوقت الدقيق من ساعة المنصة]
-• القرار الفني: [شراء 🟢 / بيع 🔴 / كسر هيكلي 💥 / سحب سيولة 🔄 / انعكاس فوري 🔄 / فخ سيولة 🚨]
-• قوة الإشارة: [عالية جدا 💥 / عالية 🔥 / متوسطة ⚡ / ضعيفة ❄️]
-• نقطة الدخول: [السعر الدقيق + شرط الدخول - يفضل إعادة اختبار المستوى]
-• نوع الدخول 🚨: [دخول مباشر / إعادة اختبار / انعكاس فوري]
-• وقت الدخول: [ فوري (Flash) / بعد إغلاق الشمعة الحالية / بعد إعادة اختبار المستوى]
-• الأهداف الربحية:
-  🎯 TP1: [السعر] - [سحب أول سيولة داخلية] - [احتمالية الوصول: عالية/متوسطة/منخفضة]
-  🎯 TP2: [السعر] - [الهدف الرئيسي - منطقة عرض/طلب قوية] - [احتمالية الوصول: عالية/متوسطة/منخفضة]
-  🎯 TP3: [السعر] - [سيولة خارجية أو سد فجوة سعرية] - [احتمالية الوصول: عالية/متوسطة/منخفضة]
-• وقف الخسارة: [السعر] - [مع 3 طبقات حماية]
-• المدة المتوقعة: [عدد الدقائق/الساعات]
-• وقت الذروة المتوقع: [خلال الـ X شموع القادمة / بعد X دقيقة]
-
-⚠️ إدارة المخاطر:
-• مستوى الثقة: [0-100]٪ = [💥/🔥/⚡/🔄/❄️/🚫]
-• نسبة نجاح الصفقة المتوقعة (V8.0): [XX]% - [التقييم: ممتاز/جيد/متوسط/ضعيف]
-• 🚨 تنبيه فخ السيولة: [نشط / غير نشط] - [إذا نشط: تفاصيل التنبيه]
-
-⚠️ **قواعد صارمة:**
-1. استخدم الأرقام من الشارت فقط — لا تخترع أسعاراً
-2. اكتب الأرقام بدون رموز عملات (1.0875 وليس $1.0875)
-3. اكتب كل حقل في سطر واحد فقط
-4. إذا لم تجد رقماً، اكتب "—" بدلاً من تخمينه
-
-الآن حلل الشارت المرفق بتركيز كامل على استخراج البيانات، وأعطني الإجابة بالتنسيق أعلاه فقط.
+{PRO_RISK_RULES}
+{OUTPUT_FORMAT}
+الآن حلل الشارت المرفق بقراءتك المباشرة، وأعطني الإجابة بالتنسيق أعلاه.
 """
+
+
+def _build_prompt_sol(symbol, candle, trade_time, candles_count, session):
+    steps = (
+        "1) تحقق من صلاحية الصورة، ثم استخرج السعر الحالي ووقت المنصة وأعلى قمة وأدنى قاع ظاهرين.\n"
+        "2) اقرأ الهيكل: BOS / CHoCH / Order Block / FVG، وحدد آخر قمم وقيعان مهمة.\n"
+        "3) قيّم الزخم من أجسام آخر الشموع وأحجامها وهل هو تسارع أم استنفاد.\n"
+        "4) اقرأ الفتائل والذيول وهل هناك رفض سعري عند مستوى.\n"
+        "5) حدد التوقيت داخل الشمعة وجدوى الدخول الآن مقابل الانتظار.\n"
+        "6) خذ قرارك النهائي بناءً على اجتماع القراءات لا على عنصر واحد."
+    )
+    return _build_prompt_common(
+        "المحلل البصري V8.0", "خبير استخراج البيانات الدقيقة من صور الشارت وقراءة السلوك السعري.",
+        steps, symbol, candle, trade_time, candles_count, session)
 
 
 def _build_prompt_astra(symbol, candle, trade_time, candles_count, session):
-    duration = {
-        "قصير (1m-15m)": "سكالبينج (1-15 د)",
-        "متوسط (4h-Daily)": "سوينج (4h - D)",
-        "طويل (Weekly-Monthly)": "استثماري (W - M)"
-    }.get(trade_time, trade_time)
-
-    return f"""أنت **المحلل الهيكلي المنطقي V8.0** — خبير SMC/Wyckoff/Volume Profile.
-
-📋 **بيانات الجلسة:**
-- الأصل: {symbol} | الفريم: {candle} | الشموع: {candles_count}
-- المدة: {duration} | الجلسة: {session['session']} ({session['utc_time']})
-
-🎯 **دورك:** المدقق المنطقي — منع فخاخ السيولة. لكن **لا تُفرط في الحذر**.
-"احتفاظ" مسموح فقط عند: تعارض 4/4 إطارات + لا كسر + لا ارتداد.
-
-🔬 **التدقيق بالترتيب:**
-1) صورة صالحة؟ إذا لا → `• بروتوكول الفشل الذاتي: الصورة غير صالحة - يرجى إرسال صورة أوضح` وتوقف
-2) HH/HL vs LH/LL (آخر 3 قمم + آخر 3 قيعان)
-3) BSL/SSL/Inducement/FVG
-4) Order Block نشط
-5) الزخم المؤسسي (شموع كبيرة متتالية)
-6) القرار: BOS صاعد+OB=شراء 🟢 | BOS هابط+OB=بيع 🔴 | كسر بحجم=كسر 💥 | كسر وهمي+ارتداد=سحب 🔄
-
-⚠️ إذا وُجد OB/FVG في اتجاهك → **لا تختر احتفاظ**.
-
-📤 **أجب بالتنسيق التالي حرفياً فقط:**
-
-📊 التحليل الفني المتقدم:
-• بروتوكول الفشل الذاتي: [الصورة صالحة / الصورة غير صالحة - يرجى إرسال صورة أوضح]
-• الوقت على المنصة (المرجع): [الوقت المستخرج من الصورة]
-• حالة الهيكل: [صاعد/هابط/متذبذب] + (توافق 4/4 إطارات: نعم / لا)
-• خريطة السيولة: [أقرب فخ سيولة Inducement] + [مناطق السيولة المستهدفة]
-• الثواني المنقضية: [X] ثانية (نافذة التنفيذ: [داخل/خارج] النافذة الذهبية)
-
-🎯 الإشارة التنفيذية:
-• السعر الحالي: [السعر الدقيق من الشارت]
-• نقطة الدخول المعدلة: [السعر بعد معامل الانزلاق إن وجد - أو نقطة إعادة الاختبار]
-• حالة الشمعة: [مفتوحة / مغلقة] [حمراء 🔴 / خضراء 🟢] - الوقت المتبقي: [الوقت الدقيق من ساعة المنصة]
-• القرار الفني: [شراء 🟢 / بيع 🔴 / كسر هيكلي 💥 / سحب سيولة 🔄 / انعكاس فوري 🔄 / فخ سيولة 🚨]
-• قوة الإشارة: [عالية جدا 💥 / عالية 🔥 / متوسطة ⚡ / ضعيفة ❄️]
-• نقطة الدخول: [السعر الدقيق + شرط الدخول - يفضل إعادة اختبار المستوى]
-• نوع الدخول 🚨: [دخول مباشر / إعادة اختبار / انعكاس فوري]
-• وقت الدخول: [ فوري (Flash) / بعد إغلاق الشمعة الحالية / بعد إعادة اختبار المستوى]
-• الأهداف الربحية:
-  🎯 TP1: [السعر] - [سحب أول سيولة داخلية] - [احتمالية الوصول: عالية/متوسطة/منخفضة]
-  🎯 TP2: [السعر] - [الهدف الرئيسي - منطقة عرض/طلب قوية] - [احتمالية الوصول: عالية/متوسطة/منخفضة]
-  🎯 TP3: [السعر] - [سيولة خارجية أو سد فجوة سعرية] - [احتمالية الوصول: عالية/متوسطة/منخفضة]
-• وقف الخسارة: [السعر] - [مع 3 طبقات حماية]
-• المدة المتوقعة: [عدد الدقائق/الساعات]
-• وقت الذروة المتوقع: [خلال الـ X شموع القادمة / بعد X دقيقة]
-
-⚠️ إدارة المخاطر:
-• مستوى الثقة: [0-100]٪ = [💥/🔥/⚡/🔄/❄️/🚫]
-• نسبة نجاح الصفقة المتوقعة (V8.0): [XX]% - [التقييم: ممتاز/جيد/متوسط/ضعيف]
-• 🚨 تنبيه فخ السيولة: [نشط / غير نشط] - [إذا نشط: تفاصيل التنبيه]
-
-⚠️ **قواعد صارمة:**
-1. استخدم الأرقام من الشارت فقط — لا تخترع أسعاراً
-2. اكتب الأرقام بدون رموز عملات
-3. اكتب كل حقل في سطر واحد فقط
-4. إذا لم تجد رقماً، اكتب "—" بدلاً من تخمينه
-
-الآن حلل الشارت المرفق وأعطني الإجابة بالتنسيق أعلاه فقط.
-"""
+    steps = (
+        "1) تحقق من صلاحية الصورة.\n"
+        "2) قارن HH/HL مع LH/LL في آخر 3 قمم و3 قيعان لتحديد الهيكل الحقيقي.\n"
+        "3) ارسم خريطة السيولة: BSL / SSL / Inducement / FVG وما إذا كانت تدعم الاتجاه أم تعاكسه.\n"
+        "4) حدّد Order Block النشط ومدى قرب السعر من مستويات مؤسسية (Wyckoff / Volume Profile).\n"
+        "5) ميّز الكسر الحقيقي من الكسر الوهمي وسحب السيولة.\n"
+        "6) كن مدققاً منطقياً يمنع فخاخ السيولة، لكن لا تُفرط في الحذر عندما تكون الأفضلية واضحة."
+    )
+    return _build_prompt_common(
+        "المحلل الهيكلي المنطقي V8.0", "خبير SMC / Wyckoff / Volume Profile ومدقق فخاخ السيولة.",
+        steps, symbol, candle, trade_time, candles_count, session)
 
 
 def _build_prompt_luna(symbol, candle, trade_time, candles_count, session):
-    duration = {
-        "قصير (1m-15m)": "سكالبينج خاطف (1-15 د)",
-        "متوسط (4h-Daily)": "سوينج (4h - D)",
-        "طويل (Weekly-Monthly)": "استثماري (W - M)"
-    }.get(trade_time, trade_time)
-
-    return f"""أنت **صائد الزخم السريع V8.0** — قناص فرص فوري.
-
-📋 **بيانات الجلسة:**
-- الأصل: {symbol} | الفريم: {candle} | الشموع: {candles_count}
-- المدة: {duration} | الجلسة: {session['session']} ({session['utc_time']})
-
-🎯 **دورك:** القناص السريع — "الفرصة لا تنتظر".
-- 3 شموع متتالية بأجسام >60% → **فرصة، ادخل فوراً**.
-- "احتفاظ" مسموح فقط عند: دوجي متتالي + لا حجم + لا اتجاه.
-
-⚡ **القنص:**
-1) صورة صالحة؟ إذا لا → `• بروتوكول الفشل الذاتي: الصورة غير صالحة - يرجى إرسال صورة أوضح` وتوقف
-2) الزخم: 3 شموع >60% جسم = قوي 🔥 | <30% = لا زخم ❄️
-3) تسارع: الشمعة الأخيرة أكبر من السابقة = تسارع ✅
-4) الفتيلة: ذيل >50% = رفض سعري
-5) التوقيت: منتصف الشمعة (10-40 ث) = داخل النافذة ✅
-6) القرار: زخم صاعد+تسارع = شراء 🟢 فوري | هابط+تسارع = بيع 🔴 فوري | ذيل+تباطؤ = انعكاس 🔄
-
-⚠️ **لا تنتظر المثالي** — إذا الزخم >60%، ادخل.
-⚠️ إذا الشمعة >2x السابقة → احتمال إجهاد → احتفاظ ذكي.
-
-📤 **أجب بالتنسيق التالي حرفياً فقط:**
-
-📊 التحليل الفني المتقدم:
-• بروتوكول الفشل الذاتي: [الصورة صالحة / الصورة غير صالحة - يرجى إرسال صورة أوضح]
-• الوقت على المنصة (المرجع): [الوقت المستخرج من الصورة]
-• حالة الهيكل: [صاعد/هابط/متذبذب] + (توافق 4/4 إطارات: نعم / لا)
-• خريطة السيولة: [أقرب فخ سيولة Inducement] + [مناطق السيولة المستهدفة]
-• الثواني المنقضية: [X] ثانية (نافذة التنفيذ: [داخل/خارج] النافذة الذهبية)
-
-🎯 الإشارة التنفيذية:
-• السعر الحالي: [السعر الدقيق من الشارت]
-• نقطة الدخول المعدلة: [السعر بعد معامل الانزلاق إن وجد - أو نقطة إعادة الاختبار]
-• حالة الشمعة: [مفتوحة / مغلقة] [حمراء 🔴 / خضراء 🟢] - الوقت المتبقي: [الوقت الدقيق من ساعة المنصة]
-• القرار الفني: [شراء 🟢 / بيع 🔴 / كسر هيكلي 💥 / سحب سيولة 🔄 / انعكاس فوري 🔄 / فخ سيولة 🚨]
-• قوة الإشارة: [عالية جدا 💥 / عالية 🔥 / متوسطة ⚡ / ضعيفة ❄️]
-• نقطة الدخول: [السعر الدقيق + شرط الدخول - يفضل إعادة اختبار المستوى]
-• نوع الدخول 🚨: [دخول مباشر / إعادة اختبار / انعكاس فوري]
-• وقت الدخول: [ فوري (Flash) / بعد إغلاق الشمعة الحالية / بعد إعادة اختبار المستوى]
-• الأهداف الربحية:
-  🎯 TP1: [السعر] - [سحب أول سيولة داخلية] - [احتمالية الوصول: عالية/متوسطة/منخفضة]
-  🎯 TP2: [السعر] - [الهدف الرئيسي - منطقة عرض/طلب قوية] - [احتمالية الوصول: عالية/متوسطة/منخفضة]
-  🎯 TP3: [السعر] - [سيولة خارجية أو سد فجوة سعرية] - [احتمالية الوصول: عالية/متوسطة/منخفضة]
-• وقف الخسارة: [السعر] - [مع 3 طبقات حماية]
-• المدة المتوقعة: [عدد الدقائق/الساعات]
-• وقت الذروة المتوقع: [خلال الـ X شموع القادمة / بعد X دقيقة]
-
-⚠️ إدارة المخاطر:
-• مستوى الثقة: [0-100]٪ = [💥/🔥/⚡/🔄/❄️/🚫]
-• نسبة نجاح الصفقة المتوقعة (V8.0): [XX]% - [التقييم: ممتاز/جيد/متوسط/ضعيف]
-• 🚨 تنبيه فخ السيولة: [نشط / غير نشط] - [إذا نشط: تفاصيل التنبيه]
-
-⚠️ **قواعد صارمة:**
-1. استخدم الأرقام من الشارت فقط — لا تخترع أسعاراً
-2. اكتب الأرقام بدون رموز عملات
-3. اكتب كل حقل في سطر واحد فقط
-4. إذا لم تجد رقماً، اكتب "—" بدلاً من تخمينه
-
-الآن حلل الشارت المرفق وأعطني الإجابة بالتنسيق أعلاه فقط.
-"""
+    steps = (
+        "1) تحقق من صلاحية الصورة.\n"
+        "2) قيّم زخم آخر الشموع (حجم الجسم نسبة للمدى) وهل هناك تسارع أم تباطؤ.\n"
+        "3) افحص الفتائل: ذيل كبير عند مستوى = رفض سعري محتمل.\n"
+        "4) قارن حجم الشمعة الأخيرة بالسابقة: شمعة ضخمة بعد حركة طويلة قد تعني إجهاداً.\n"
+        "5) انظر لموقع السعر من القمم والقيعان القريبة قبل أن تعتبر الزخم فرصة.\n"
+        "6) كن سريعاً وعملياً، لكن الفرصة الحقيقية هي التي يدعمها السياق وليس الزخم وحده."
+    )
+    return _build_prompt_common(
+        "صائد الزخم السريع V8.0", "قناص فرص فوري يقرأ الزخم والفتائل بسرعة ودقة.",
+        steps, symbol, candle, trade_time, candles_count, session)
 
 
 PROMPT_BUILDERS = {
@@ -1275,21 +1239,23 @@ PROMPT_BUILDERS = {
 
 
 # ============================================
-# محرك التحليل الثلاثي — النسخة المُصلحة V8.1
+# محرك التحليل الثلاثي — النسخة V8.2
 # ============================================
 async def _call_model(model, prompt, image_b64, max_tokens=2500):
-    """استدعاء النموذج مع منع قطع الردود وتحسين الاتساق"""
+    """استدعاء النموذج مع إلحاق JSON_SUFFIX وفحص الرد الفارغ وإعادة محاولة واحدة للأخطاء المؤقتة"""
     headers = {
         "Authorization": f"Bearer {MISTRAL_KEY}",
         "Content-Type": "application/json"
     }
+    full_prompt = f"{prompt}\n{JSON_SUFFIX}"
     body = {
         "model": model,
         "messages": [{
             "role": "user",
             "content": [
-                {"type": "text", "text": prompt},
-                {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{image_b64}"}}
+                {"type": "text", "text": full_prompt},
+                # نوع الصورة image/jpeg ليتطابق مع compress_image
+                {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{image_b64}"}}
             ]
         }],
         "max_tokens": max_tokens,
@@ -1298,19 +1264,34 @@ async def _call_model(model, prompt, image_b64, max_tokens=2500):
         "frequency_penalty": 0.2,
         "presence_penalty": 0.1
     }
-    try:
-        loop = asyncio.get_event_loop()
-        r = await loop.run_in_executor(
-            None,
-            lambda: requests.post(MISTRAL_URL, json=body, headers=headers, timeout=120)
-        )
-        if r.status_code == 200:
-            return {'model': model, 'success': True,
-                    'content': r.json()['choices'][0]['message']['content']}
-        return {'model': model, 'success': False,
-                'error': f"HTTP {r.status_code}: {r.text[:200]}"}
-    except Exception as e:
-        return {'model': model, 'success': False, 'error': str(e)}
+
+    last_error = 'خطأ غير معروف'
+    for attempt in range(2):
+        try:
+            loop = asyncio.get_running_loop()
+            r = await loop.run_in_executor(
+                None,
+                lambda: requests.post(MISTRAL_URL, json=body, headers=headers, timeout=120)
+            )
+            if r.status_code == 200:
+                data = r.json()
+                choices = data.get('choices') or [{}]
+                content = (choices[0].get('message') or {}).get('content') or ''
+                content = content.strip()
+                if not content:
+                    last_error = 'رد فارغ من النموذج'
+                else:
+                    return {'model': model, 'success': True, 'content': content}
+            else:
+                last_error = f"HTTP {r.status_code}: {r.text[:200]}"
+                if r.status_code not in (429, 500, 502, 503, 504):
+                    break
+        except Exception as e:
+            last_error = str(e)
+        if attempt == 0:
+            await asyncio.sleep(2)
+
+    return {'model': model, 'success': False, 'error': last_error}
 
 
 def _extract_number(text, price_hint=False):
@@ -1329,11 +1310,21 @@ def _extract_number(text, price_hint=False):
         m = re.search(pat, s)
         if m:
             try:
-                val = float(m.group(1).replace(',', ''))
-                return val
+                return float(m.group(1).replace(',', ''))
             except ValueError:
                 continue
     return None
+
+
+def _to_float(v):
+    """تحويل قيمة JSON إلى رقم موجب أو None"""
+    if v is None or isinstance(v, bool):
+        return None
+    try:
+        f = float(str(v).replace(',', '').strip())
+        return f if f > 0 else None
+    except (ValueError, TypeError):
+        return None
 
 
 def _map_decision(raw):
@@ -1350,33 +1341,61 @@ def _map_decision(raw):
     return 'HOLD'
 
 
+def _extract_json(text):
+    """استخراج آخر كائن JSON يحتوي على decision من نص الرد (يتجاهل كتل markdown)"""
+    if not text:
+        return None
+    cleaned = re.sub(r'```(?:json)?', '', text)
+    candidates = []
+    depth = 0
+    start = None
+    for i, ch in enumerate(cleaned):
+        if ch == '{':
+            if depth == 0:
+                start = i
+            depth += 1
+        elif ch == '}' and depth > 0:
+            depth -= 1
+            if depth == 0 and start is not None:
+                candidates.append(cleaned[start:i + 1])
+                start = None
+    for cand in reversed(candidates):
+        if '"decision"' in cand:
+            try:
+                data = json.loads(cand)
+                if isinstance(data, dict):
+                    return data
+            except Exception:
+                continue
+    return None
+
+
 def _validate_price_logic(p):
-    """تصحيح الأهداف غير المنطقية بناءً على اتجاه القرار"""
-    d = p['decision']
-    entry, sl = p['entry'], p['sl']
-    if not entry or not sl:
+    """
+    فحص منطق الأسعار الأساسي: لا يحذف ولا يعدّل أي سعر.
+    يضع علامة تحذير فقط عند وجود تناقض واضح مع اتجاه القرار.
+    """
+    p['price_warning'] = ''
+    d = p.get('decision')
+    entry, sl = p.get('entry'), p.get('sl')
+    tps = [p.get(k) for k in ('tp1', 'tp2', 'tp3') if p.get(k)]
+    if not entry:
         return p
     if d == 'BUY':
-        if sl >= entry: p['sl'] = None
-        for k in ('tp1', 'tp2', 'tp3'):
-            if p[k] and p[k] <= entry:
-                p[k] = None
-        tps = sorted([v for v in (p['tp1'], p['tp2'], p['tp3']) if v])
-        for i, k in enumerate(('tp1', 'tp2', 'tp3')):
-            p[k] = tps[i] if i < len(tps) else None
+        if sl and sl >= entry:
+            p['price_warning'] = 'وقف الخسارة أعلى من الدخول في صفقة شراء'
+        elif tps and all(t <= entry for t in tps):
+            p['price_warning'] = 'كل الأهداف أسفل الدخول في صفقة شراء'
     elif d == 'SELL':
-        if sl <= entry: p['sl'] = None
-        for k in ('tp1', 'tp2', 'tp3'):
-            if p[k] and p[k] >= entry:
-                p[k] = None
-        tps = sorted([v for v in (p['tp1'], p['tp2'], p['tp3']) if v], reverse=True)
-        for i, k in enumerate(('tp1', 'tp2', 'tp3')):
-            p[k] = tps[i] if i < len(tps) else None
+        if sl and sl <= entry:
+            p['price_warning'] = 'وقف الخسارة أسفل الدخول في صفقة بيع'
+        elif tps and all(t >= entry for t in tps):
+            p['price_warning'] = 'كل الأهداف أعلى الدخول في صفقة بيع'
     return p
 
 
 def _parse_response(content):
-    """تحليل رد النموذج بدقة عالية"""
+    """قراءة JSON أولاً، ثم القراءة النصية كخيار احتياطي فقط عند غياب JSON"""
     if not content:
         return {'valid': False, 'decision': 'HOLD', 'confidence': 0}
 
@@ -1384,109 +1403,147 @@ def _parse_response(content):
     p = {
         'valid': True, 'image_valid': True, 'platform_time': None,
         'structure': 'غير محدد', 'timeframe_agreement': False,
-        'liquidity_map': '', 'execution_window': 'خارج',
+        'liquidity_map': '', 'elapsed': '', 'execution_window': 'خارج',
         'current_price': None, 'entry': None, 'sl': None,
         'tp1': None, 'tp2': None, 'tp3': None,
-        'decision': 'HOLD', 'decision_raw': '', 'signal_strength': 'متوسطة',
+        'tp1_note': '', 'tp2_note': '', 'tp3_note': '', 'sl_note': '',
+        'decision': 'HOLD', 'decision_raw': '', 'signal_strength': '',
         'entry_type': '', 'entry_timing': '', 'candle_state': '',
-        'confidence': 50, 'success_rate': 50,
-        'liquidity_trap': 'غير نشط', 'reasoning': '', 'raw': content
+        'duration_text': '', 'peak_text': '',
+        'confidence': 50, 'success_rate': None,
+        'liquidity_trap': '', 'liquidity_ok': None,
+        'reasoning': '', 'price_warning': '', 'raw': content
     }
-
-    if re.search(r'الصورة غير صالحة|صورة أوضح|invalid image', text, re.IGNORECASE):
-        p['valid'] = False
-        p['image_valid'] = False
-        return p
 
     def grab(pat, default=None):
         m = re.search(pat, text, re.IGNORECASE)
         return m.group(1).strip() if m else default
 
+    data = _extract_json(text)
+
+    # فحص صلاحية الصورة (لا يُطبّق إذا وُجد JSON)
+    if data is None:
+        fail_line = grab(r'بروتوكول الفشل الذاتي[^:]*:\s*([^\n]+)', '') or ''
+        if 'غير صالحة' in fail_line and 'الصورة صالحة' not in fail_line:
+            p['valid'] = False
+            p['image_valid'] = False
+            return p
+
+    # ---- حقول نصية وصفية (للعرض) ----
     p['platform_time'] = grab(r'الوقت على المنصة[^:]*:\s*([^\n]+)')
     p['structure'] = grab(r'حالة الهيكل[^:]*:\s*([^\n+(]+)', 'غير محدد')
     agree = grab(r'توافق 4/4 إطارات[^:]*:\s*([^\n)]+)', '')
     p['timeframe_agreement'] = 'نعم' in (agree or '')
     p['liquidity_map'] = grab(r'خريطة السيولة[^:]*:\s*([^\n]+)', '')
-    p['execution_window'] = grab(r'نافذة التنفيذ[^:]*:\s*\[?([^\])]+)', 'خارج')
-
-    p['current_price'] = _extract_number(grab(r'السعر الحالي[^:]*:\s*([^\n]+)'))
-    p['entry'] = _extract_number(grab(r'نقطة الدخول[^:]*:\s*([^\n]+)'))
+    p['elapsed'] = grab(r'الثواني المنقضية[^:]*:\s*([^\n]+)', '')
     p['candle_state'] = grab(r'حالة الشمعة[^:]*:\s*([^\n]+)', '')
-
-    p['decision_raw'] = grab(r'القرار الفني[^:]*:\s*([^\n]+)', 'احتفاظ')
-    p['decision'] = _map_decision(p['decision_raw'])
-    p['signal_strength'] = grab(r'قوة الإشارة[^:]*:\s*([^\n💥🔥⚡❄️]+)', 'متوسطة').strip()
+    p['signal_strength'] = (grab(r'قوة الإشارة[^:]*:\s*([^\n]+)', '') or '')
     p['entry_type'] = grab(r'نوع الدخول[^:]*:\s*([^\n]+)', '')
     p['entry_timing'] = grab(r'وقت الدخول[^:]*:\s*([^\n]+)', '')
-
-    p['tp1'] = _extract_number(grab(r'TP1[^:]*:\s*([^\n-]+)', ''))
-    p['tp2'] = _extract_number(grab(r'TP2[^:]*:\s*([^\n-]+)', ''))
-    p['tp3'] = _extract_number(grab(r'TP3[^:]*:\s*([^\n-]+)', ''))
-    p['sl'] = _extract_number(grab(r'وقف الخسارة[^:]*:\s*([^\n-]+)', ''))
-
-    c = grab(r'مستوى الثقة[^:]*:\s*(\d+)', '')
-    if c and c.isdigit():
-        p['confidence'] = max(0, min(100, int(c)))
-
-    sr = grab(r'نسبة نجاح الصفقة[^:]*:\s*(\d+)', '')
-    if sr and sr.isdigit():
-        p['success_rate'] = max(0, min(100, int(sr)))
-
-    p['liquidity_trap'] = grab(r'تنبيه فخ السيولة[^:]*:\s*([^\n-]+)', 'غير نشط')
+    p['liquidity_trap'] = grab(r'تنبيه فخ السيولة[^:]*:\s*([^\n]+)', '')
+    p['duration_text'] = grab(r'المدة المتوقعة[^:]*:\s*([^\n]+)', '')
+    p['peak_text'] = grab(r'وقت الذروة المتوقع[^:]*:\s*([^\n]+)', '')
     p['reasoning'] = p['liquidity_map']
 
-    p = _validate_price_logic(p)
-    return p
+    def note_of(raw):
+        """يستخرج الوصف بعد السعر في سطر الهدف/الوقف"""
+        if raw and ' - ' in raw:
+            return raw.split(' - ', 1)[1].strip()
+        return ''
+
+    tp_raw = {k: grab(rf'{k.upper()}[^:]*:\s*([^\n]+)', '') for k in ('tp1', 'tp2', 'tp3')}
+    sl_raw = grab(r'وقف الخسارة[^:]*:\s*([^\n]+)', '')
+    for k in ('tp1', 'tp2', 'tp3'):
+        p[f'{k}_note'] = note_of(tp_raw[k])
+    p['sl_note'] = note_of(sl_raw)
+
+    if data is not None:
+        # ---- JSON أولاً ----
+        p['decision_raw'] = str(data.get('decision', 'HOLD'))
+        p['decision'] = _map_decision(p['decision_raw'])
+        try:
+            p['confidence'] = max(0, min(100, int(float(data.get('confidence', 50)))))
+        except (ValueError, TypeError):
+            p['confidence'] = 50
+        try:
+            if data.get('success_rate') is not None:
+                p['success_rate'] = max(0, min(100, int(float(data.get('success_rate')))))
+        except (ValueError, TypeError):
+            pass
+        for k in ('entry', 'sl', 'tp1', 'tp2', 'tp3'):
+            p[k] = _to_float(data.get(k))
+        p['current_price'] = p['entry']
+        if isinstance(data.get('liquidity_ok'), bool):
+            p['liquidity_ok'] = data['liquidity_ok']
+        if data.get('structure'):
+            p['structure'] = str(data['structure'])
+        if data.get('reason'):
+            p['reasoning'] = str(data['reason'])
+    else:
+        # ---- قراءة نصية احتياطية عند غياب JSON ----
+        p['current_price'] = _extract_number(grab(r'السعر الحالي[^:]*:\s*([^\n]+)'))
+        p['entry'] = _extract_number(grab(r'نقطة الدخول:\s*([^\n]+)')) or p['current_price']
+        p['decision_raw'] = grab(r'القرار الفني[^:]*:\s*([^\n]+)', 'احتفاظ')
+        p['decision'] = _map_decision(p['decision_raw'])
+        for k in ('tp1', 'tp2', 'tp3'):
+            p[k] = _extract_number(tp_raw[k])
+        p['sl'] = _extract_number(sl_raw)
+
+        c = grab(r'مستوى الثقة[^:]*:\s*(\d+)', '')
+        if c and c.isdigit():
+            p['confidence'] = max(0, min(100, int(c)))
+
+        sr = grab(r'نسبة نجاح الصفقة[^:]*:\s*(\d+)', '')
+        if sr and sr.isdigit():
+            p['success_rate'] = max(0, min(100, int(sr)))
+
+    return _validate_price_logic(p)
 
 
 def _consensus(results):
-    """تصويت مرجّح بالثقة بدلاً من تصويت بسيط"""
+    """
+    تصويت مرجّح بثقة النماذج الفعلية دون إضافة نقاط ثقة وهمية.
+    مستويات الدخول والأهداف تؤخذ من أعلى النماذج ثقة ضمن المتفقين على القرار،
+    حتى لا تُخلط أرقام من قراءات مختلفة للشارت.
+    """
     valid = [r for r in results if r.get('success') and r.get('parsed', {}).get('valid')]
 
     if not valid:
         return {'decision': 'HOLD', 'confidence': 0,
                 'reasoning': 'فشل النماذج', 'votes': {},
-                'models_used': [], 'agreeing_count': 0, 'total_models': 0}
+                'models_used': [], 'agreeing_count': 0, 'total_models': 0,
+                'best': {}, 'success_rate': None}
 
     weighted = {}
     raw_votes = {}
     for r in valid:
         d = r['parsed']['decision']
-        c = r['parsed'].get('confidence', 50) or 50
-        weighted[d] = weighted.get(d, 0) + c
+        c = r['parsed'].get('confidence', 50) or 0
+        weighted[d] = weighted.get(d, 0) + max(c, 1)
         raw_votes[d] = raw_votes.get(d, 0) + 1
 
-    final = max(weighted, key=weighted.get)
-    vc = raw_votes[final]
-    total = len(valid)
-
-    if final == 'TRAP' and vc == total:
-        structures = [r['parsed'].get('structure', '') for r in valid]
-        if any('صاعد' in s or 'هابط' in s for s in structures):
-            final = 'REVERSAL'
-            raw_votes['REVERSAL'] = raw_votes.get('REVERSAL', 0) + vc
-            raw_votes['TRAP'] = 0
-
+    final = max(weighted, key=lambda k: (weighted[k], raw_votes[k]))
     agreeing = [r for r in valid if r['parsed']['decision'] == final] or valid
-    avg_conf = sum(r['parsed'].get('confidence', 50) for r in agreeing) // len(agreeing)
+    avg_conf = round(sum(r['parsed'].get('confidence', 50) or 0 for r in agreeing) / len(agreeing))
 
-    if vc == total:
-        avg_conf = min(100, avg_conf + 10)
-    elif vc == 2:
-        avg_conf = min(100, avg_conf + 5)
+    best_r = max(agreeing, key=lambda r: r['parsed'].get('confidence', 0) or 0)
+    best = best_r['parsed']
 
-    def avg_level(key):
-        vals = [r['parsed'].get(key) for r in agreeing if r['parsed'].get(key)]
-        return sum(vals) / len(vals) if vals else None
+    srs = [r['parsed']['success_rate'] for r in agreeing if r['parsed'].get('success_rate') is not None]
+    avg_sr = round(sum(srs) / len(srs)) if srs else None
 
     return {
-        'decision': final, 'confidence': avg_conf,
-        'votes': {k: v for k, v in raw_votes.items() if v > 0},
-        'entry': avg_level('entry'), 'sl': avg_level('sl'),
-        'tp1': avg_level('tp1'), 'tp2': avg_level('tp2'), 'tp3': avg_level('tp3'),
-        'reasoning': " | ".join([f"{r['model'].split('-')[-1]}:{r['parsed']['decision']}({r['parsed']['confidence']}%)" for r in valid]),
+        'decision': final, 'confidence': avg_conf, 'success_rate': avg_sr,
+        'votes': dict(raw_votes),
+        'entry': best.get('entry'), 'sl': best.get('sl'),
+        'tp1': best.get('tp1'), 'tp2': best.get('tp2'), 'tp3': best.get('tp3'),
+        'best': best, 'best_model': best_r['model'],
+        'reasoning': " | ".join(
+            f"{r['model'].split('-')[-1]}:{r['parsed']['decision']}({r['parsed']['confidence']}%)"
+            for r in valid
+        ),
         'models_used': [r['model'] for r in valid],
-        'agreeing_count': len(agreeing), 'total_models': total,
+        'agreeing_count': len(agreeing), 'total_models': len(valid),
     }
 
 
@@ -1504,6 +1561,37 @@ def _duration_text(t):
     return {"قصير (1m-15m)": "5-15 دقيقة",
             "متوسط (4h-Daily)": "4 ساعات - يومي",
             "طويل (Weekly-Monthly)": "أسبوعي - شهري"}.get(t, "—")
+
+
+def _md_clean(s, limit=160):
+    """تنظيف نص قادم من النموذج حتى لا يكسر تنسيق Markdown في تيليجرام"""
+    if not s:
+        return "—"
+    s = re.sub(r'[*_`\[\]]', '', str(s)).strip()
+    return (s[:limit] + '…') if len(s) > limit else (s or "—")
+
+
+async def _safe_edit(msg, text, parse_mode="Markdown"):
+    """تعديل رسالة مع رجوع تلقائي لنص عادي إذا فشل Markdown"""
+    try:
+        await msg.edit_text(text, parse_mode=parse_mode)
+        return True
+    except Exception:
+        try:
+            await msg.edit_text(text.replace('*', '').replace('`', ''))
+            return True
+        except Exception:
+            return False
+
+
+async def _safe_reply(message, text, parse_mode="Markdown", **kwargs):
+    try:
+        return await message.reply_text(text, parse_mode=parse_mode, **kwargs)
+    except Exception:
+        try:
+            return await message.reply_text(text.replace('*', '').replace('`', ''), **kwargs)
+        except Exception:
+            return None
 
 
 def _format_final(symbol, candle, trade_time, candles_count, session, cons, results):
@@ -1526,12 +1614,18 @@ def _format_final(symbol, candle, trade_time, candles_count, session, cons, resu
     votes = cons.get('votes', {})
     vote_str = " | ".join([f"{k}:{v}" for k, v in votes.items() if v > 0])
 
-    valid_results = [r for r in results if r.get('success') and r.get('parsed', {}).get('valid')]
-    best = valid_results[0]['parsed'] if valid_results else {}
-    structure = best.get('structure', 'غير محدد')
-    agree = 'نعم' if any(r['parsed'].get('timeframe_agreement') for r in valid_results) else 'لا'
-    platform_time = best.get('platform_time') or session['utc_time']
-    liquidity = best.get('liquidity_map', '')[:100]
+    best = cons.get('best') or {}
+    structure = _md_clean(best.get('structure'), 40)
+    agree = 'نعم' if any(r['parsed'].get('timeframe_agreement')
+                         for r in results if r.get('parsed', {}).get('valid')) else 'لا'
+    platform_time = _md_clean(best.get('platform_time') or session['utc_time'], 40)
+    liquidity = _md_clean(best.get('liquidity_map'), 120)
+    elapsed = _md_clean(best.get('elapsed'), 60)
+    candle_state = _md_clean(best.get('candle_state'), 80)
+    entry_type = _md_clean(best.get('entry_type'), 40)
+    entry_timing = _md_clean(best.get('entry_timing'), 60)
+    duration_txt = _md_clean(best.get('duration_text') or _duration_text(trade_time), 60)
+    peak_txt = _md_clean(best.get('peak_text'), 60)
 
     entry = cons.get('entry')
     sl = cons.get('sl')
@@ -1542,7 +1636,16 @@ def _format_final(symbol, candle, trade_time, candles_count, session, cons, resu
         risk = abs(entry - sl)
         reward = abs(tp1 - entry)
         if risk > 0:
-            rr_text = f" (R:R ≈ 1:{reward/risk:.2f})"
+            rr_text = f" (R:R ≈ 1:{reward / risk:.2f})"
+
+    def level(label, price, note):
+        extra = f" - {_md_clean(note, 90)}" if note else ""
+        return f"{label} {_fmt_price(price)}{extra}"
+
+    trap_active = d == 'TRAP' or 'نشط' in (best.get('liquidity_trap') or '') and 'غير نشط' not in (best.get('liquidity_trap') or '')
+    liq_ok = best.get('liquidity_ok')
+    sr = cons.get('success_rate')
+    sr_txt = f"{sr}%" if sr is not None else f"{conf}%"
 
     lines = [
         "📊 التحليل الفني المتقدم:",
@@ -1550,32 +1653,42 @@ def _format_final(symbol, candle, trade_time, candles_count, session, cons, resu
         f"• الوقت على المنصة (المرجع): {platform_time}",
         f"• حالة الهيكل: {structure} + (توافق 4/4 إطارات: {agree})",
         f"• خريطة السيولة: {liquidity}",
-        "• الثواني المنقضية: -- ثانية (نافذة التنفيذ: داخل النافذة الذهبية)",
+        f"• الثواني المنقضية: {elapsed}",
         "",
         "🎯 الإشارة التنفيذية:",
-        f"• السعر الحالي: {_fmt_price(entry)}",
+        f"• السعر الحالي: {_fmt_price(best.get('current_price') or entry)}",
         f"• نقطة الدخول المعدلة: {_fmt_price(entry)}",
-        "• حالة الشمعة: مفتوحة - الوقت المتبقي: --",
+        f"• حالة الشمعة: {candle_state}",
         f"• القرار الفني: {dec_ar}",
         f"• قوة الإشارة: {strength} {se}",
         f"• نقطة الدخول: {_fmt_price(entry)}{rr_text}",
-        f"• نوع الدخول 🚨: {'دخول مباشر' if conf >= 85 else 'إعادة اختبار'}",
-        f"• وقت الدخول: {'فوري (Flash)' if conf >= 90 else 'بعد إغلاق الشمعة'}",
+        f"• نوع الدخول 🚨: {entry_type}",
+        f"• وقت الدخول: {entry_timing}",
         "• الأهداف الربحية:",
-        f"  🎯 TP1: {_fmt_price(tp1)} - [سحب أول سيولة داخلية] - [احتمالية الوصول: عالية]",
-        f"  🎯 TP2: {_fmt_price(tp2)} - [الهدف الرئيسي - منطقة عرض/طلب قوية] - [احتمالية الوصول: متوسطة]",
-        f"  🎯 TP3: {_fmt_price(tp3)} - [سيولة خارجية أو سد فجوة] - [احتمالية الوصول: متوسطة]",
-        f"• وقف الخسارة: {_fmt_price(sl)} - [مع 3 طبقات حماية]",
-        f"• المدة المتوقعة: {_duration_text(trade_time)}",
-        "• وقت الذروة المتوقع: خلال الـ 5 شموع القادمة",
+        "  🎯 " + level("TP1:", tp1, best.get('tp1_note')),
+        "  🎯 " + level("TP2:", tp2, best.get('tp2_note')),
+        "  🎯 " + level("TP3:", tp3, best.get('tp3_note')),
+        "• " + level("وقف الخسارة:", sl, best.get('sl_note')),
+        f"• المدة المتوقعة: {duration_txt}",
+        f"• وقت الذروة المتوقع: {peak_txt}",
         "",
         "⚠️ إدارة المخاطر:",
         f"• مستوى الثقة: {conf}٪ = {se}",
-        f"• نسبة نجاح الصفقة المتوقعة (V8.0): {cons.get('confidence', 50)}% - {'ممتاز' if conf >= 85 else 'جيد' if conf >= 70 else 'متوسط'}",
-        f"• 🚨 تنبيه فخ السيولة: {'نشط' if d == 'TRAP' else 'غير نشط'}",
+        f"• نسبة نجاح الصفقة المتوقعة (V8.0): {sr_txt}",
+        f"• 🚨 تنبيه فخ السيولة: {'نشط' if trap_active else 'غير نشط'}",
+    ]
+    if liq_ok is False:
+        lines.append("• ⚠️ السيولة/القمم/الذيول لا تدعم الاتجاه بشكل كامل - خفّض الحجم")
+    if best.get('price_warning'):
+        lines.append(f"• ⚠️ تنبيه منطق الأسعار: {_md_clean(best['price_warning'], 80)}")
+    if best.get('reasoning'):
+        lines.append(f"• 🧠 السبب: {_md_clean(best['reasoning'], 160)}")
+
+    lines += [
         "",
         "━━━━━━━━━━━━━━━━━━",
-        f"🤖 **التصويت:** {ok}/3 نماذج | {vote_str}",
+        f"🤖 **التصويت:** {ok}/{len(MODELS_FOR_ANALYSIS)} نماذج | {vote_str}",
+        f"🧮 **التفصيل:** {_md_clean(cons.get('reasoning'), 200)}",
         f"📊 **الجلسة:** {session['session']} ({session['volatility']})",
         f"⚙️ **الفريم:** {candle} | **الشموع:** {candles_count}",
     ]
@@ -1586,9 +1699,11 @@ async def analyze_chart_image(update, context, image_path, candle, trade_time, s
                                candles_count=100, send_wait=True):
     user_id = update.effective_user.id
     wait_msg = None
+    compressed = None
+    message = update.effective_message
     try:
         if send_wait:
-            wait_msg = await update.message.reply_text(
+            wait_msg = await message.reply_text(
                 "🧠 **التحليل الثلاثي الاحترافي...**\n"
                 "🟢 بصري | 🔴 هيكلي | ⚡ زخمي\n"
                 "⏳ 20-35 ثانية"
@@ -1598,26 +1713,33 @@ async def analyze_chart_image(update, context, image_path, candle, trade_time, s
             sub_ok, _, _ = SubscriptionSystem.check_subscription(user_id)
             if not sub_ok:
                 if SystemSettings.get('analysis_requires_subscription', 1) == 1:
+                    txt = ("⚠️ التحليل للمشتركين فقط.\n\n"
+                           "🔑 فعّل اشتراكك: /activate")
                     if wait_msg:
-                        await wait_msg.edit_text(
-                            "⚠️ التحليل للمشتركين فقط.\n\n"
-                            f"🔑 فعّل اشتراكك: /activate"
-                        )
+                        await _safe_edit(wait_msg, txt, parse_mode=None)
+                    else:
+                        await message.reply_text(txt)
                     return None
 
         compressed = compress_image(image_path)
         b64 = encode_image(compressed)
         if not b64:
+            txt = "❌ فشل قراءة الصورة."
             if wait_msg:
-                await wait_msg.edit_text("❌ فشل قراءة الصورة.")
+                await _safe_edit(wait_msg, txt, parse_mode=None)
+            else:
+                await message.reply_text(txt)
             return None
 
+        # بصمة الصورة بعد تجهيز b64، ومفتاح الكاش يعتمد عليها
         img_hash = hashlib.md5(b64.encode()).hexdigest()
         cache_key = f"analysis_{user_id}_{symbol}_{candle}_{trade_time}_{img_hash}"
         cached = cache_get(cache_key)
         if cached:
             if wait_msg:
-                await wait_msg.edit_text(cached, parse_mode="Markdown")
+                await _safe_edit(wait_msg, cached)
+            else:
+                await _safe_reply(message, cached)
             return cached
 
         session = get_market_session(user_id)
@@ -1640,45 +1762,54 @@ async def analyze_chart_image(update, context, image_path, candle, trade_time, s
             else:
                 processed.append(r)
 
-        cons = _consensus(processed)
-        SubscriptionSystem.increment_usage(user_id, 'chart_analysis_3models')
-        ReferralSystem.add_points(user_id, SystemSettings.get('analysis_points', 1), 'analysis')
-        save_analysis_context(user_id, cons.get('reasoning', ''))
+        responded = [r for r in processed if r.get('success')]
+        valid = [r for r in responded if r.get('parsed', {}).get('valid')]
 
+        # فشل كامل: لا نحتسب استخداماً ولا نحفظ في الكاش
+        if not valid:
+            if responded:
+                txt = ("⚠️ الصورة غير صالحة للتحليل.\n"
+                       "يرجى إرسال لقطة أوضح للشارت تظهر فيها الشموع والأسعار والوقت.")
+            else:
+                errs = "; ".join(str(r.get('error', ''))[:60] for r in processed[:2])
+                txt = f"❌ تعذر إكمال التحليل حالياً. حاول مرة أخرى بعد قليل.\n{errs}"
+            if wait_msg:
+                await _safe_edit(wait_msg, txt, parse_mode=None)
+            else:
+                await message.reply_text(txt)
+            return None
+
+        cons = _consensus(processed)
         final = _format_final(symbol, candle, trade_time, candles_count,
                               session, cons, processed)
 
-        cache_set(cache_key, final)
-
         if wait_msg:
-            try:
-                await wait_msg.edit_text(final, parse_mode="Markdown")
-            except Exception:
-                await update.message.reply_text(final)
+            await _safe_edit(wait_msg, final)
         else:
-            await update.message.reply_text(final, parse_mode="Markdown")
+            await _safe_reply(message, final)
+
+        # التحليل نجح: الآن فقط نحفظ الكاش ونحتسب الاستخدام
+        cache_set(cache_key, final)
+        SubscriptionSystem.increment_usage(user_id, 'chart_analysis_3models')
+        ReferralSystem.add_points(user_id, SystemSettings.get('analysis_points', 1), 'analysis')
+        save_analysis_context(user_id, cons.get('reasoning', ''))
 
         if SystemSettings.get('channel_auto_post', 1) == 1:
             min_c = SystemSettings.get('channel_min_confidence', 85)
             if cons['confidence'] >= min_c and cons['decision'] not in ('HOLD', 'INVALID'):
                 await _post_to_channel(context, symbol, candle, trade_time, cons, session)
 
-        try:
-            if compressed != image_path:
-                os.remove(compressed)
-        except Exception:
-            pass
-
         return final
     except Exception as e:
         print(f"❌ {e}")
         traceback.print_exc()
         if wait_msg:
-            try:
-                await wait_msg.edit_text(f"❌ خطأ: {str(e)[:100]}")
-            except Exception:
-                pass
+            await _safe_edit(wait_msg, f"❌ خطأ: {str(e)[:100]}", parse_mode=None)
         return None
+    finally:
+        # حذف الصورة المضغوطة المؤقتة بأمان
+        if compressed and compressed != image_path:
+            safe_remove(compressed)
 
 
 async def _post_to_channel(context, symbol, candle, trade_time, cons, session):
@@ -1690,7 +1821,7 @@ async def _post_to_channel(context, symbol, candle, trade_time, cons, session):
         emoji = {'BUY': '🟢', 'SELL': '🔴', 'BREAKOUT': '💥',
                  'SWEEP': '🔄', 'REVERSAL': '🔄'}.get(d, '🟡')
         d_ar = {'BUY': 'شراء', 'SELL': 'بيع', 'BREAKOUT': 'كسر هيكلي',
-                'SWEEP': 'سحب سيولة', 'REVERSAL': 'انعكاس'}.get(d, d)
+                'SWEEP': 'سحب سيولة', 'REVERSAL': 'انعكاس', 'TRAP': 'فخ سيولة'}.get(d, d)
         text = (
             f"{emoji} **توصية جديدة - {d_ar}** {emoji}\n"
             f"━━━━━━━━━━━━━━━━━━\n"
@@ -1729,7 +1860,7 @@ def get_online_symbols():
     # Cache 24 ساعة
     if online_symbols_cache['data'] and time.time() - online_symbols_cache['timestamp'] < 86400:
         return online_symbols_cache['data']
-    
+
     try:
         # محاولة جلب من TradingView Scanner (مجاني - لا يحتاج مفتاح)
         url = "https://scanner.tradingview.com/forex/scan"
@@ -1762,7 +1893,7 @@ def get_online_symbols():
                 return online
     except Exception as e:
         print(f"⚠️ أونلاين: {e}")
-    
+
     # Fallback
     return CATEGORIES
 
@@ -1818,13 +1949,13 @@ def is_subscribed(user_id):
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     uid = user.id
-    
+
     SubscriptionSystem.register_user(
         user_id=uid, username=user.username, first_name=user.first_name,
         last_name=user.last_name, language_code=user.language_code, is_bot=user.is_bot
     )
     ReferralSystem.get_or_create_user(uid)
-    
+
     # معالجة الإحالة
     if context.args and context.args[0].startswith('ref_'):
         try:
@@ -1842,10 +1973,10 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         pass
         except (ValueError, IndexError):
             pass
-    
+
     session = get_market_session(uid)
     subscribed = is_subscribed(uid)
-    
+
     if uid == ADMIN_ID:
         welcome = (
             f"👑 **مرحباً أيها الأدمن**\n\n"
@@ -1858,7 +1989,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             welcome, reply_markup=admin_main_keyboard(), parse_mode="Markdown"
         )
         return ADMIN_MAIN
-    
+
     elif subscribed:
         ok, name, details = SubscriptionSystem.check_subscription(uid)
         welcome = (
@@ -1895,12 +2026,12 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def handle_main_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = update.message.text
     uid = update.effective_user.id
-    
+
     # Rate limit
     if not rate_limiter.is_allowed(uid):
         await update.message.reply_text("⚠️ طلبات كثيرة. انتظر دقيقة.")
         return MAIN_MENU
-    
+
     # أزرار المستخدم غير المشترك
     if text == "🔑 تفعيل اشتراك":
         await update.message.reply_text(
@@ -1912,11 +2043,11 @@ async def handle_main_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
             reply_markup=ReplyKeyboardMarkup([["❌ إلغاء"]], resize_keyboard=True)
         )
         return ACTIVATE_CODE_MODE
-    
+
     if text == "👤 تفاصيل حسابي" or text == "👤 حسابي":
         await show_my_account(update, context)
         return MAIN_MENU
-    
+
     if text == "🆘 الدعم الفني":
         if not SystemSettings.get('support_enabled', 1):
             await update.message.reply_text("⚠️ الدعم معطل حالياً.")
@@ -1926,7 +2057,7 @@ async def handle_main_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
             reply_markup=ReplyKeyboardMarkup([["❌ إلغاء"]], resize_keyboard=True)
         )
         return SUPPORT_MODE
-    
+
     if text == "📢 القناة":
         ch = ChannelSettings.get('main')
         await update.message.reply_text(
@@ -1935,7 +2066,10 @@ async def handle_main_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
             parse_mode="Markdown"
         )
         return MAIN_MENU
-    
+
+    if text == "👑 لوحة الأدمن" and uid == ADMIN_ID:
+        return await start_admin(update, context)
+
     # فحص الصلاحية للباقي
     if not is_subscribed(uid):
         await update.message.reply_text(
@@ -1944,7 +2078,7 @@ async def handle_main_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
             reply_markup=locked_keyboard()
         )
         return MAIN_MENU
-    
+
     # أزرار المشترك
     if text == "⚙️ إعدادات التحليل":
         kb = [CANDLE_SPEEDS[i:i+3] for i in range(0, len(CANDLE_SPEEDS), 3)]
@@ -1954,7 +2088,7 @@ async def handle_main_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
             reply_markup=ReplyKeyboardMarkup(kb, resize_keyboard=True)
         )
         return SETTINGS_CANDLE
-    
+
     if text == "📊 تحليل صورة":
         candle, trade_time, _, _ = get_user_setting(uid)
         await update.message.reply_text(
@@ -1965,14 +2099,14 @@ async def handle_main_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
             parse_mode="Markdown"
         )
         return ANALYZE_MODE
-    
+
     if text == "💬 دردشة":
         await update.message.reply_text(
             "💬 **وضع الدردشة**\n\nأرسل سؤالك أو /stop للإيقاف:",
             reply_markup=ReplyKeyboardMarkup([["🛑 إيقاف الدردشة"]], resize_keyboard=True)
         )
         return CHAT_MODE
-    
+
     if text == "📈 توصية":
         symbols = get_online_symbols()
         kb = [[k] for k in symbols.keys()]
@@ -1983,10 +2117,10 @@ async def handle_main_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
             parse_mode="Markdown"
         )
         return RECOMMENDATION_MODE
-    
+
     if text == "🏠 القائمة الرئيسية" or text == "❌ إلغاء":
         return await return_to_main(update, context)
-    
+
     return MAIN_MENU
 
 
@@ -2008,13 +2142,13 @@ async def return_to_main(update, context):
 async def show_my_account(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     uid = user.id
-    
+
     ok, name, details = SubscriptionSystem.check_subscription(uid)
     stats = SubscriptionSystem.get_user_stats(uid)
     points_row = ReferralSystem.get_or_create_user(uid)
     points = points_row[0] if points_row else 0
     referrals = ReferralSystem.get_referral_count(uid)
-    
+
     if ok and details:
         sub_status = f"✅ نشط - {name}"
         end_info = ""
@@ -2029,10 +2163,12 @@ async def show_my_account(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 end_info += f"\n• 📅 ينتهي: {end.strftime('%Y-%m-%d %H:%M')}"
             except Exception:
                 pass
+        else:
+            end_info = "\n• ♾️ مدى الحياة"
     else:
         sub_status = "❌ لا يوجد اشتراك"
         end_info = ""
-    
+
     # بناء النص للنسخ
     copy_text = (
         f"👤 تفاصيل حسابي - Obeida Trading\n"
@@ -2053,7 +2189,7 @@ async def show_my_account(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"⭐ نقاطك: {points}\n"
         f"👥 إحالات ناجحة: {referrals}\n"
     )
-    
+
     # عرض مع Markdown
     display_text = (
         f"👤 **تفاصيل حسابك**\n\n"
@@ -2072,16 +2208,14 @@ async def show_my_account(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"⭐ نقاطك: **{points}**\n"
         f"👥 إحالات: **{referrals}**\n"
     )
-    
+
     kb = InlineKeyboardMarkup([
         [InlineKeyboardButton("📋 نسخ التفاصيل", callback_data=f"copy_{uid}")]
     ])
-    
-    await update.message.reply_text(
-        display_text, parse_mode="Markdown", reply_markup=kb
-    )
-    # نحفظ النص للنسخ
+
+    # نحفظ النص للنسخ قبل الإرسال
     context.user_data[f'copy_text_{uid}'] = copy_text
+    await _safe_reply(update.effective_message, display_text, reply_markup=kb)
 
 
 # ============================================
@@ -2090,13 +2224,13 @@ async def show_my_account(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def handle_activate_code(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = update.message.text.strip()
     uid = update.effective_user.id
-    
+
     if text in ("❌ إلغاء", "🏠 القائمة الرئيسية"):
         return await return_to_main(update, context)
-    
+
     # رفع الكود وتوحيده
     code = text.upper().strip()
-    
+
     if not code.startswith("OBEIDA-"):
         await update.message.reply_text(
             "❌ صيغة الكود غير صحيحة.\n"
@@ -2105,19 +2239,19 @@ async def handle_activate_code(update: Update, context: ContextTypes.DEFAULT_TYP
             parse_mode="Markdown"
         )
         return ACTIVATE_CODE_MODE
-    
+
     ok, msg, data = ActivationCodes.validate_and_use(code, uid)
-    
+
     if not ok:
         await update.message.reply_text(f"{msg}\n\nأعد المحاولة أو /cancel")
         return ACTIVATE_CODE_MODE
-    
+
     # نجح - أضف الاشتراك
     sub_ok, sub_data = SubscriptionSystem.add_subscription(
         uid, data['sub_type'], added_by=ADMIN_ID,
         duration_seconds=data['duration']
     )
-    
+
     if sub_ok:
         await update.message.reply_text(
             f"🎉 **تم تفعيل اشتراكك بنجاح!**\n\n"
@@ -2140,7 +2274,7 @@ async def handle_activate_code(update: Update, context: ContextTypes.DEFAULT_TYP
         except Exception:
             pass
         return MAIN_MENU
-    
+
     await update.message.reply_text("❌ خطأ في التفعيل. تواصل مع الأدمن.")
     return ACTIVATE_CODE_MODE
 
@@ -2151,10 +2285,10 @@ async def handle_activate_code(update: Update, context: ContextTypes.DEFAULT_TYP
 async def handle_settings_candle(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = update.message.text
     uid = update.effective_user.id
-    
+
     if text in ("🏠 القائمة الرئيسية", "❌ إلغاء"):
         return await return_to_main(update, context)
-    
+
     if text in CANDLE_SPEEDS:
         save_user_setting(uid, "candle", text)
         kb = [TRADE_TIMES[i:i+2] for i in range(0, len(TRADE_TIMES), 2)]
@@ -2164,7 +2298,7 @@ async def handle_settings_candle(update: Update, context: ContextTypes.DEFAULT_T
             reply_markup=ReplyKeyboardMarkup(kb, resize_keyboard=True)
         )
         return SETTINGS_TIME
-    
+
     await update.message.reply_text("❌ اختر سرعة صحيحة")
     return SETTINGS_CANDLE
 
@@ -2172,10 +2306,10 @@ async def handle_settings_candle(update: Update, context: ContextTypes.DEFAULT_T
 async def handle_settings_time(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = update.message.text
     uid = update.effective_user.id
-    
+
     if text in ("🏠 القائمة الرئيسية", "❌ إلغاء"):
         return await return_to_main(update, context)
-    
+
     if text in TRADE_TIMES:
         save_user_setting(uid, "trade_time", text)
         await update.message.reply_text(
@@ -2183,7 +2317,7 @@ async def handle_settings_time(update: Update, context: ContextTypes.DEFAULT_TYP
             reply_markup=main_keyboard(uid)
         )
         return MAIN_MENU
-    
+
     await update.message.reply_text("❌ اختر مدة صحيحة")
     return SETTINGS_TIME
 
@@ -2194,46 +2328,44 @@ async def handle_settings_time(update: Update, context: ContextTypes.DEFAULT_TYP
 async def handle_analyze_mode(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = update.message.text
     uid = update.effective_user.id
-    
+
     if text in ("🏠 القائمة الرئيسية", "❌ إلغاء"):
         return await return_to_main(update, context)
-    
+
     await update.message.reply_text("📤 أرسل صورة الشارت.")
     return ANALYZE_MODE
 
 
 async def handle_image_analysis(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
-    
+
     if not is_subscribed(uid):
         await update.message.reply_text(
             "⚠️ التحليل للمشتركين فقط.",
             reply_markup=locked_keyboard()
         )
         return MAIN_MENU
-    
+
     if not rate_limiter.is_allowed(uid):
         await update.message.reply_text("⚠️ طلبات كثيرة. انتظر دقيقة.")
         return ANALYZE_MODE
-    
+
     candle, trade_time, _, _ = get_user_setting(uid)
-    
+
     photo = await update.message.photo[-1].get_file()
     ts = int(time.time())
     path = os.path.join(IMAGE_CACHE_DIR, f"img_{uid}_{ts}.jpg")
     await photo.download_to_drive(path)
-    
-    await analyze_chart_image(
-        update, context, path,
-        candle=candle, trade_time=trade_time,
-        symbol="CHART", candles_count=100
-    )
-    
+
     try:
-        os.remove(path)
-    except Exception:
-        pass
-    
+        await analyze_chart_image(
+            update, context, path,
+            candle=candle, trade_time=trade_time,
+            symbol="CHART", candles_count=100
+        )
+    finally:
+        safe_remove(path)
+
     await update.message.reply_text(
         "🔽 أرسل صورة أخرى أو /stop للخروج",
         reply_markup=ReplyKeyboardMarkup([["🏠 القائمة الرئيسية"]], resize_keyboard=True)
@@ -2247,20 +2379,20 @@ async def handle_image_analysis(update: Update, context: ContextTypes.DEFAULT_TY
 async def handle_chat_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = update.message.text
     uid = update.effective_user.id
-    
+
     if text in ("🛑 إيقاف الدردشة", "🏠 القائمة الرئيسية"):
         return await return_to_main(update, context)
-    
+
     if not is_subscribed(uid):
         await update.message.reply_text("⚠️ الدردشة للمشتركين فقط.")
         return MAIN_MENU
-    
+
     if not rate_limiter.is_allowed(uid):
         await update.message.reply_text("⚠️ طلبات كثيرة. انتظر دقيقة.")
         return CHAT_MODE
-    
+
     wait = await update.message.reply_text("🤔 أفكر...")
-    
+
     try:
         headers = {"Authorization": f"Bearer {MISTRAL_KEY}", "Content-Type": "application/json"}
         payload = {
@@ -2271,9 +2403,16 @@ async def handle_chat_message(update: Update, context: ContextTypes.DEFAULT_TYPE
             ],
             "max_tokens": 2000, "temperature": 0.15
         }
-        r = requests.post(MISTRAL_URL, headers=headers, json=payload, timeout=60)
+        loop = asyncio.get_running_loop()
+        r = await loop.run_in_executor(
+            None,
+            lambda: requests.post(MISTRAL_URL, headers=headers, json=payload, timeout=60)
+        )
         if r.status_code == 200:
-            result = r.json()['choices'][0]['message']['content']
+            result = (r.json().get('choices') or [{}])[0].get('message', {}).get('content') or ''
+            if not result.strip():
+                await wait.edit_text("❌ رد فارغ، أعد المحاولة.")
+                return CHAT_MODE
             for i in range(0, len(result), 4000):
                 chunk = result[i:i+4000]
                 if i == 0:
@@ -2286,7 +2425,7 @@ async def handle_chat_message(update: Update, context: ContextTypes.DEFAULT_TYPE
             await wait.edit_text(f"❌ خطأ: {r.status_code}")
     except Exception as e:
         await wait.edit_text(f"❌ {e}")
-    
+
     return CHAT_MODE
 
 
@@ -2296,10 +2435,10 @@ async def handle_chat_message(update: Update, context: ContextTypes.DEFAULT_TYPE
 async def handle_recommendation(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = update.message.text.strip()
     uid = update.effective_user.id
-    
+
     if text in ("🏠 القائمة الرئيسية", "❌ إلغاء"):
         return await return_to_main(update, context)
-    
+
     if text == "🔙 العودة للقائمة":
         symbols = get_online_symbols()
         kb = [[k] for k in symbols.keys()]
@@ -2309,13 +2448,13 @@ async def handle_recommendation(update: Update, context: ContextTypes.DEFAULT_TY
             reply_markup=ReplyKeyboardMarkup(kb, resize_keyboard=True)
         )
         return RECOMMENDATION_MODE
-    
+
     if not is_subscribed(uid):
         await update.message.reply_text("⚠️ التوصيات للمشتركين فقط.")
         return MAIN_MENU
-    
+
     symbols = get_online_symbols()
-    
+
     if text in symbols:
         kb = [[a] for a in symbols[text]]
         kb.append(["🔙 العودة للقائمة", "🏠 القائمة الرئيسية"])
@@ -2324,40 +2463,40 @@ async def handle_recommendation(update: Update, context: ContextTypes.DEFAULT_TY
             reply_markup=ReplyKeyboardMarkup(kb, resize_keyboard=True)
         )
         return CATEGORY_SELECTION
-    
+
     # بحث عن الرمز
     symbol = None
     for lst in symbols.values():
         if text in lst:
             symbol = text
             break
-    
+
     if symbol:
         if not rate_limiter.is_allowed(uid):
             await update.message.reply_text("⚠️ طلبات كثيرة. انتظر دقيقة.")
             return RECOMMENDATION_MODE
-        
+
         wait = await update.message.reply_text(f"📸 سحب شارت {symbol}...")
         candle, trade_time, _, _ = get_user_setting(uid)
-        chart = download_chart(symbol, candle)
-        
+        loop = asyncio.get_running_loop()
+        chart = await loop.run_in_executor(None, download_chart, symbol, candle)
+
         if chart and os.path.exists(chart):
-            with open(chart, 'rb') as f:
-                await update.message.reply_photo(photo=f, caption=f"📈 {symbol} ({candle})")
-            await wait.edit_text("🧠 التحليل الثلاثي...")
-            await analyze_chart_image(
-                update, context, chart, candle, trade_time, symbol,
-                candles_count=100, send_wait=False
-            )
             try:
-                os.remove(chart)
-            except Exception:
-                pass
+                with open(chart, 'rb') as f:
+                    await update.message.reply_photo(photo=f, caption=f"📈 {symbol} ({candle})")
+                await wait.edit_text("🧠 التحليل الثلاثي...")
+                await analyze_chart_image(
+                    update, context, chart, candle, trade_time, symbol,
+                    candles_count=100, send_wait=False
+                )
+            finally:
+                safe_remove(chart)
         else:
             await wait.edit_text("❌ فشل سحب الشارت. حاول مرة أخرى.")
-        
+
         SubscriptionSystem.increment_usage(uid, 'recommendation')
-        
+
         kb = [[k] for k in symbols.keys()]
         kb.append(["🏠 القائمة الرئيسية"])
         await update.message.reply_text(
@@ -2365,7 +2504,7 @@ async def handle_recommendation(update: Update, context: ContextTypes.DEFAULT_TY
             reply_markup=ReplyKeyboardMarkup(kb, resize_keyboard=True)
         )
         return RECOMMENDATION_MODE
-    
+
     await update.message.reply_text("❌ خيار غير معروف.")
     return RECOMMENDATION_MODE
 
@@ -2377,29 +2516,27 @@ async def handle_support(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = update.message.text
     uid = update.effective_user.id
     user = update.effective_user
-    
+
     if text in ("❌ إلغاء", "🏠 القائمة الرئيسية"):
         return await return_to_main(update, context)
-    
+
     tid = SupportSystem.create_ticket(
         uid, user.username or str(uid), "دعم", text
     )
-    
+
     try:
         await context.bot.send_message(
             chat_id=ADMIN_ID,
-            text=(f"🆘 **دعم #{tid}**\n\n"
-                  f"👤 @{user.username or uid} | ID: `{uid}`\n"
+            text=(f"🆘 دعم #{tid}\n\n"
+                  f"👤 @{user.username or uid} | ID: {uid}\n"
                   f"💬 {text}\n\n"
-                  f"للرد: `/reply {tid} ردك`"),
-            parse_mode="Markdown"
+                  f"للرد: /reply {tid} ردك")
         )
     except Exception as e:
         print(f"⚠️ إشعار: {e}")
-    
+
     await update.message.reply_text(f"✅ تم إرسال رسالتك (#{tid}).")
-    await return_to_main(update, context)
-    return MAIN_MENU
+    return await return_to_main(update, context)
 
 
 # ============================================
@@ -2410,7 +2547,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await query.answer()
     data = query.data
     uid = update.effective_user.id
-    
+
     if data.startswith("copy_"):
         target = data[5:]
         copy_text = context.user_data.get(f'copy_text_{target}', '')
@@ -2421,9 +2558,9 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
         else:
             await query.message.reply_text("⚠️ النص غير متوفر.")
-    
+
     elif data.startswith("admin_"):
-        # سيتم معالجتها في الجزء 3
+        # تُعالج في main_callback
         pass
 
 
@@ -2435,6 +2572,7 @@ async def stop_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data.pop('awaiting', None)
     return await return_to_main(update, context)
 
 
@@ -2463,7 +2601,7 @@ async def referral_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     points_row = ReferralSystem.get_or_create_user(uid)
     points = points_row[0] if points_row else 0
     rp = SystemSettings.get('referral_points', 10)
-    
+
     await update.message.reply_text(
         f"👥 **نظام الإحالة**\n\n"
         f"⭐ نقاطك: {points}\n"
@@ -2473,7 +2611,8 @@ async def referral_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"شارك الرابط واربح نقاطاً!",
         parse_mode="Markdown"
     )
-    
+
+
 # ============================================
 # لوحة الأدمن من تيليجرام
 # ============================================
@@ -2481,10 +2620,10 @@ async def referral_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def start_admin(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """دخول لوحة الأدمن"""
     if update.effective_user.id != ADMIN_ID:
-        await update.message.reply_text("⚠️ ليس لديك صلاحية.")
+        await update.effective_message.reply_text("⚠️ ليس لديك صلاحية.")
         return MAIN_MENU
-    
-    await update.message.reply_text(
+
+    await update.effective_message.reply_text(
         "👑 **لوحة الأدمن**\n\nاختر القسم:",
         reply_markup=admin_main_keyboard(),
         parse_mode="Markdown"
@@ -2492,43 +2631,94 @@ async def start_admin(update: Update, context: ContextTypes.DEFAULT_TYPE):
     return ADMIN_MAIN
 
 
+async def _handle_admin_awaiting(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """معالجة المدخلات المعلّقة للأدمن (رد تذكرة / رسالة لمستخدم / تعديل قناة). يرجع True إن عولجت."""
+    awaiting = context.user_data.get('awaiting')
+    if not awaiting:
+        return False
+
+    text = (update.message.text or '').strip()
+    if text in ("❌ إلغاء", "/cancel"):
+        context.user_data.pop('awaiting', None)
+        context.user_data.pop('awaiting_target', None)
+        await update.message.reply_text("تم الإلغاء.", reply_markup=admin_main_keyboard())
+        return True
+
+    if awaiting == 'channel':
+        context.user_data.pop('awaiting', None)
+        await admin_ch_receive(update, context)
+        return True
+
+    if awaiting == 'ticket_reply':
+        tid = context.user_data.pop('awaiting_target', None)
+        context.user_data.pop('awaiting', None)
+        uid = SupportSystem.add_reply(tid, text)
+        if uid:
+            try:
+                await context.bot.send_message(
+                    chat_id=uid, text=f"📬 رد الإدارة (#{tid})\n\n{text}"
+                )
+                await update.message.reply_text("✅ تم إرسال الرد.", reply_markup=admin_main_keyboard())
+            except Exception as e:
+                await update.message.reply_text(f"⚠️ {e}", reply_markup=admin_main_keyboard())
+        else:
+            await update.message.reply_text("❌ التذكرة غير موجودة.", reply_markup=admin_main_keyboard())
+        return True
+
+    if awaiting == 'msg_user':
+        target = context.user_data.pop('awaiting_target', None)
+        context.user_data.pop('awaiting', None)
+        try:
+            await context.bot.send_message(chat_id=target, text=f"📩 رسالة من الإدارة:\n\n{text}")
+            await update.message.reply_text("✅ تم الإرسال.", reply_markup=admin_main_keyboard())
+        except Exception as e:
+            await update.message.reply_text(f"⚠️ تعذر الإرسال: {e}", reply_markup=admin_main_keyboard())
+        return True
+
+    return False
+
+
 async def handle_admin_main(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """معالجة قائمة الأدمن الرئيسية"""
     if update.effective_user.id != ADMIN_ID:
         return MAIN_MENU
-    
+
+    if await _handle_admin_awaiting(update, context):
+        return ADMIN_MAIN
+
     text = update.message.text
-    
+
     if text == "📊 الإحصائيات":
         return await admin_stats(update, context)
-    
+
     if text == "👥 المستخدمين":
         return await admin_users(update, context)
-    
+
     if text == "🎫 أكواد التفعيل":
         return await admin_codes_menu(update, context)
-    
+
     if text == "⚙️ الإعدادات":
         return await admin_settings(update, context)
-    
+
     if text == "📢 القنوات":
         return await admin_channels(update, context)
-    
+
     if text == "📨 إذاعة":
         await update.message.reply_text(
             "📨 **إذاعة رسالة**\n\n"
             "أرسل الرسالة التي تريد إرسالها لكل المشتركين:\n\n"
             "أو /cancel للإلغاء",
-            reply_markup=ReplyKeyboardMarkup([["❌ إلغاء"]], resize_keyboard=True)
+            reply_markup=ReplyKeyboardMarkup([["❌ إلغاء"]], resize_keyboard=True),
+            parse_mode="Markdown"
         )
         return ADMIN_BROADCAST
-    
+
     if text == "🆘 التذاكر":
         return await admin_tickets(update, context)
-    
+
     if text == "🏠 القائمة الرئيسية":
         return await return_to_main(update, context)
-    
+
     return ADMIN_MAIN
 
 
@@ -2538,7 +2728,7 @@ async def handle_admin_main(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def admin_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
     stats = SubscriptionSystem.get_stats()
     code_stats = ActivationCodes.get_stats()
-    
+
     # إحصائيات إضافية
     total_referrals = 0
     total_points = 0
@@ -2552,7 +2742,7 @@ async def admin_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
             total_points = row[0] if row and row[0] else 0
     except Exception:
         pass
-    
+
     text = (
         f"📊 **إحصائيات النظام**\n"
         f"━━━━━━━━━━━━━━━━━━\n\n"
@@ -2572,12 +2762,12 @@ async def admin_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"• النشر التلقائي: {'✅' if SystemSettings.get('channel_auto_post') else '❌'}\n"
         f"• الدعم: {'✅' if SystemSettings.get('support_enabled') else '❌'}\n"
     )
-    
+
     kb = InlineKeyboardMarkup([
         [InlineKeyboardButton("🔄 تحديث", callback_data="admin_refresh_stats")]
     ])
-    
-    await update.message.reply_text(
+
+    await update.effective_message.reply_text(
         text, parse_mode="Markdown", reply_markup=kb
     )
     return ADMIN_MAIN
@@ -2588,14 +2778,14 @@ async def admin_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ============================================
 async def admin_users(update: Update, context: ContextTypes.DEFAULT_TYPE):
     users = SubscriptionSystem.get_all_users(limit=20)
-    
+
     if not users:
-        await update.message.reply_text("لا يوجد مستخدمون.")
+        await update.effective_message.reply_text("لا يوجد مستخدمون.")
         return ADMIN_MAIN
-    
+
     text = "👥 **آخر 20 مستخدم:**\n━━━━━━━━━━━━━━━━━━\n"
     kb_buttons = []
-    
+
     for u in users:
         uid, uname, fname, created, last_active, blocked, sub_name, sub_end = u
         status = "🚫" if blocked else "✅"
@@ -2607,10 +2797,9 @@ async def admin_users(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 callback_data=f"admin_user_{uid}"
             )
         ])
-    
-    await update.message.reply_text(
-        text,
-        parse_mode="Markdown",
+
+    await _safe_reply(
+        update.effective_message, text,
         reply_markup=InlineKeyboardMarkup(kb_buttons[:15])
     )
     return ADMIN_MAIN
@@ -2620,12 +2809,12 @@ async def admin_user_details(update: Update, context: ContextTypes.DEFAULT_TYPE)
     """عرض تفاصيل مستخدم مع أزرار تحكم"""
     query = update.callback_query
     await query.answer()
-    
+
     if update.effective_user.id != ADMIN_ID:
         return
-    
+
     uid = int(query.data.split('_')[-1])
-    
+
     # جلب بيانات المستخدم
     user_info = None
     try:
@@ -2638,17 +2827,17 @@ async def admin_user_details(update: Update, context: ContextTypes.DEFAULT_TYPE)
             user_info = cur.fetchone()
     except Exception:
         pass
-    
+
     if not user_info:
         await query.message.reply_text("❌ المستخدم غير موجود.")
         return
-    
+
     ok, name, details = SubscriptionSystem.check_subscription(uid)
     stats = SubscriptionSystem.get_user_stats(uid)
     points_row = ReferralSystem.get_or_create_user(uid)
     points = points_row[0] if points_row else 0
     referrals = ReferralSystem.get_referral_count(uid)
-    
+
     text = (
         f"👤 **تفاصيل المستخدم**\n"
         f"━━━━━━━━━━━━━━━━━━\n"
@@ -2663,13 +2852,13 @@ async def admin_user_details(update: Update, context: ContextTypes.DEFAULT_TYPE)
     )
     if ok and details and details.get('end'):
         text += f"📅 ينتهي: {details['end'][:16]}\n"
-    
+
     text += (
         f"━━━━━━━━━━━━━━━━━━\n"
         f"📊 استخدامات: {len(stats)} ميزة\n"
         f"⭐ النقاط: {points} | 👥 الإحالات: {referrals}\n"
     )
-    
+
     kb = InlineKeyboardMarkup([
         [InlineKeyboardButton("➕ إضافة اشتراك", callback_data=f"admin_addsub_{uid}")],
         [InlineKeyboardButton("❌ إلغاء الاشتراك", callback_data=f"admin_revokesub_{uid}")],
@@ -2680,22 +2869,20 @@ async def admin_user_details(update: Update, context: ContextTypes.DEFAULT_TYPE)
         [InlineKeyboardButton("💬 إرسال رسالة", callback_data=f"admin_msg_{uid}")],
         [InlineKeyboardButton("🔙 رجوع", callback_data="admin_back_users")],
     ])
-    
-    await query.message.reply_text(
-        text, parse_mode="Markdown", reply_markup=kb
-    )
+
+    await _safe_reply(query.message, text, reply_markup=kb)
 
 
 async def admin_add_sub_to_user(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """إضافة اشتراك لمستخدم - عرض الأنواع"""
     query = update.callback_query
     await query.answer()
-    
+
     if update.effective_user.id != ADMIN_ID:
         return
-    
+
     uid = int(query.data.split('_')[-1])
-    
+
     types = [
         ('hourly', '⏰ ساعة'),
         ('daily', '📅 يوم'),
@@ -2704,13 +2891,13 @@ async def admin_add_sub_to_user(update: Update, context: ContextTypes.DEFAULT_TY
         ('yearly', '📅 سنة'),
         ('lifetime', '♾️ مدى الحياة'),
     ]
-    
+
     kb_buttons = [
         [InlineKeyboardButton(label, callback_data=f"admin_apply_{uid}_{sub}")]
         for sub, label in types
     ]
     kb_buttons.append([InlineKeyboardButton("🔙 رجوع", callback_data=f"admin_user_{uid}")])
-    
+
     await query.message.reply_text(
         f"➕ **إضافة اشتراك للمستخدم** `{uid}`\n\n"
         f"اختر النوع:",
@@ -2723,22 +2910,23 @@ async def admin_apply_sub(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """تطبيق الاشتراك"""
     query = update.callback_query
     await query.answer()
-    
+
     if update.effective_user.id != ADMIN_ID:
         return
-    
+
     parts = query.data.split('_')
     uid = int(parts[2])
     sub_type = parts[3]
-    
+
     ok, data = SubscriptionSystem.add_subscription(uid, sub_type, added_by=ADMIN_ID)
-    
+
     if ok:
+        end_txt = data['end'][:16] if data.get('end') else 'مدى الحياة'
         await query.message.reply_text(
             f"✅ **تم إضافة الاشتراك**\n\n"
             f"👤 المستخدم: `{uid}`\n"
             f"💎 النوع: {data['name']}\n"
-            f"📅 ينتهي: {data.get('end', 'مدى الحياة')}",
+            f"📅 ينتهي: {end_txt}",
             parse_mode="Markdown"
         )
         # إشعار المستخدم
@@ -2747,7 +2935,7 @@ async def admin_apply_sub(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 chat_id=uid,
                 text=f"🎉 **تم تفعيل اشتراكك!**\n\n"
                      f"💎 النوع: {data['name']}\n"
-                     f"📅 ينتهي: {data.get('end', 'مدى الحياة')[:16] if data.get('end') else 'مدى الحياة'}\n\n"
+                     f"📅 ينتهي: {end_txt}\n\n"
                      f"🚀 استمتع بكل الميزات!",
                 parse_mode="Markdown",
                 reply_markup=main_keyboard(uid)
@@ -2762,13 +2950,13 @@ async def admin_revoke_sub(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """إلغاء اشتراك"""
     query = update.callback_query
     await query.answer()
-    
+
     if update.effective_user.id != ADMIN_ID:
         return
-    
+
     uid = int(query.data.split('_')[-1])
     SubscriptionSystem.revoke_subscription(uid)
-    
+
     await query.message.reply_text(
         f"✅ تم إلغاء اشتراك `{uid}`.",
         parse_mode="Markdown"
@@ -2786,12 +2974,12 @@ async def admin_toggle_block(update: Update, context: ContextTypes.DEFAULT_TYPE)
     """حظر/فك حظر مستخدم"""
     query = update.callback_query
     await query.answer()
-    
+
     if update.effective_user.id != ADMIN_ID:
         return
-    
+
     uid = int(query.data.split('_')[-1])
-    
+
     # تحقق من الحالة
     is_blocked = False
     try:
@@ -2802,7 +2990,7 @@ async def admin_toggle_block(update: Update, context: ContextTypes.DEFAULT_TYPE)
             is_blocked = row[0] if row else 0
     except Exception:
         pass
-    
+
     if is_blocked:
         SubscriptionSystem.unblock_user(uid)
         await query.message.reply_text(f"✅ تم فك حظر `{uid}`.", parse_mode="Markdown")
@@ -2823,15 +3011,15 @@ async def admin_toggle_block(update: Update, context: ContextTypes.DEFAULT_TYPE)
 # ============================================
 async def admin_codes_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     stats = ActivationCodes.get_stats()
-    
+
     kb = InlineKeyboardMarkup([
         [InlineKeyboardButton("➕ كود واحد", callback_data="admin_gen_single")],
         [InlineKeyboardButton("📦 10 أكواد", callback_data="admin_gen_batch")],
         [InlineKeyboardButton("📋 عرض الأكواد المتاحة", callback_data="admin_list_codes")],
         [InlineKeyboardButton("🔙 رجوع", callback_data="admin_back_main")],
     ])
-    
-    await update.message.reply_text(
+
+    await update.effective_message.reply_text(
         f"🎫 **أكواد التفعيل**\n"
         f"━━━━━━━━━━━━━━━━━━\n"
         f"• الإجمالي: {stats['total']}\n"
@@ -2848,10 +3036,10 @@ async def admin_gen_single(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """إنشاء كود واحد - عرض الأنواع"""
     query = update.callback_query
     await query.answer()
-    
+
     if update.effective_user.id != ADMIN_ID:
         return
-    
+
     types = [
         ('hourly', '⏰ ساعة'),
         ('daily', '📅 يوم'),
@@ -2860,16 +3048,17 @@ async def admin_gen_single(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ('yearly', '📅 سنة'),
         ('lifetime', '♾️ مدى الحياة'),
     ]
-    
+
     kb_buttons = [
         [InlineKeyboardButton(label, callback_data=f"admin_gen_sub_{sub}_1")]
         for sub, label in types
     ]
     kb_buttons.append([InlineKeyboardButton("🔙 رجوع", callback_data="admin_back_codes")])
-    
+
     await query.message.reply_text(
         "🎫 **إنشاء كود واحد**\n\nاختر نوع الاشتراك:",
-        reply_markup=InlineKeyboardMarkup(kb_buttons)
+        reply_markup=InlineKeyboardMarkup(kb_buttons),
+        parse_mode="Markdown"
     )
 
 
@@ -2877,10 +3066,10 @@ async def admin_gen_batch(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """إنشاء 10 أكواد - عرض الأنواع"""
     query = update.callback_query
     await query.answer()
-    
+
     if update.effective_user.id != ADMIN_ID:
         return
-    
+
     types = [
         ('hourly', '⏰ ساعة'),
         ('daily', '📅 يوم'),
@@ -2889,16 +3078,17 @@ async def admin_gen_batch(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ('yearly', '📅 سنة'),
         ('lifetime', '♾️ مدى الحياة'),
     ]
-    
+
     kb_buttons = [
         [InlineKeyboardButton(label, callback_data=f"admin_gen_sub_{sub}_10")]
         for sub, label in types
     ]
     kb_buttons.append([InlineKeyboardButton("🔙 رجوع", callback_data="admin_back_codes")])
-    
+
     await query.message.reply_text(
         "📦 **إنشاء 10 أكواد**\n\nاختر نوع الاشتراك:",
-        reply_markup=InlineKeyboardMarkup(kb_buttons)
+        reply_markup=InlineKeyboardMarkup(kb_buttons),
+        parse_mode="Markdown"
     )
 
 
@@ -2906,33 +3096,33 @@ async def admin_generate_codes(update: Update, context: ContextTypes.DEFAULT_TYP
     """توليد الأكواد فعلياً"""
     query = update.callback_query
     await query.answer()
-    
+
     if update.effective_user.id != ADMIN_ID:
         return
-    
+
     # admin_gen_sub_{type}_{count}
     parts = query.data.split('_')
     sub_type = parts[3]
     count = int(parts[4])
-    
+
     codes = []
     for _ in range(count):
         result = ActivationCodes.generate_code(sub_type, ADMIN_ID)
         if result:
             codes.append(result)
-    
+
     if not codes:
         await query.message.reply_text("❌ فشل التوليد.")
         return
-    
+
     text = f"🎫 **تم توليد {len(codes)} كود**\n"
     text += f"💎 النوع: {ActivationCodes.SUBSCRIPTION_TYPES[sub_type]['name']}\n"
     text += "━━━━━━━━━━━━━━━━━━\n\n"
     for c in codes:
         text += f"`{c['code']}`\n"
-    
+
     text += "\n⚠️ **احفظ هذه الأكواد الآن**"
-    
+
     await query.message.reply_text(text, parse_mode="Markdown")
 
 
@@ -2940,21 +3130,21 @@ async def admin_list_codes(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """عرض الأكواد المتاحة"""
     query = update.callback_query
     await query.answer()
-    
+
     if update.effective_user.id != ADMIN_ID:
         return
-    
+
     codes = ActivationCodes.list_codes(limit=20, only_unused=True)
-    
+
     if not codes:
         await query.message.reply_text("لا توجد أكواد متاحة.")
         return
-    
+
     text = "🎫 **الأكواد المتاحة (آخر 20):**\n━━━━━━━━━━━━━━━━━━\n"
     for c in codes:
         code, sub_type, used_by, created, expires = c
         text += f"`{code}` — {ActivationCodes.SUBSCRIPTION_TYPES.get(sub_type, {}).get('name', sub_type)}\n"
-    
+
     await query.message.reply_text(text, parse_mode="Markdown")
 
 
@@ -2968,7 +3158,7 @@ async def admin_settings(update: Update, context: ContextTypes.DEFAULT_TYPE):
     support = SystemSettings.get('support_enabled')
     rate = SystemSettings.get('rate_limit_per_minute')
     ref_pts = SystemSettings.get('referral_points')
-    
+
     text = (
         f"⚙️ **الإعدادات الحالية**\n"
         f"━━━━━━━━━━━━━━━━━━\n"
@@ -2979,7 +3169,7 @@ async def admin_settings(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"• Rate Limit: {rate} طلب/دقيقة\n"
         f"• نقاط الإحالة: {ref_pts}\n"
     )
-    
+
     kb = InlineKeyboardMarkup([
         [InlineKeyboardButton("🎁 التحليلات المجانية", callback_data="admin_set_free")],
         [InlineKeyboardButton(
@@ -2993,8 +3183,8 @@ async def admin_settings(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )],
         [InlineKeyboardButton("🔙 رجوع", callback_data="admin_back_main")],
     ])
-    
-    await update.message.reply_text(
+
+    await update.effective_message.reply_text(
         text, parse_mode="Markdown", reply_markup=kb
     )
     return ADMIN_MAIN
@@ -3004,10 +3194,10 @@ async def admin_set_free(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """تعديل التحليلات المجانية"""
     query = update.callback_query
     await query.answer()
-    
+
     if update.effective_user.id != ADMIN_ID:
         return
-    
+
     options = [
         (0, "🔒 قفل صارم (0)"),
         (1, "1️⃣ تحليل واحد"),
@@ -3015,54 +3205,55 @@ async def admin_set_free(update: Update, context: ContextTypes.DEFAULT_TYPE):
         (3, "3️⃣ ثلاثة"),
         (-1, "♾️ غير محدود"),
     ]
-    
+
     kb = InlineKeyboardMarkup([
         [InlineKeyboardButton(label, callback_data=f"admin_free_set_{val}")]
         for val, label in options
     ] + [[InlineKeyboardButton("🔙 رجوع", callback_data="admin_back_settings")]])
-    
+
     await query.message.reply_text(
         "🎁 **التحليلات المجانية**\n\nاختر:",
-        reply_markup=kb
+        reply_markup=kb,
+        parse_mode="Markdown"
     )
 
 
 async def admin_free_set(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
-    
+
     if update.effective_user.id != ADMIN_ID:
         return
-    
+
     val = int(query.data.split('_')[-1])
     SystemSettings.set('free_analyses_limit', val, updated_by=ADMIN_ID)
-    
+
     await query.message.reply_text(f"✅ تم التعيين: {val}")
 
 
 async def admin_toggle_autopost(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
-    
+
     if update.effective_user.id != ADMIN_ID:
         return
-    
+
     current = SystemSettings.get('channel_auto_post', 1)
     SystemSettings.set('channel_auto_post', 0 if current else 1, updated_by=ADMIN_ID)
-    
+
     await query.message.reply_text(f"✅ النشر التلقائي: {'مفعل' if not current else 'معطل'}")
 
 
 async def admin_toggle_support(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
-    
+
     if update.effective_user.id != ADMIN_ID:
         return
-    
+
     current = SystemSettings.get('support_enabled', 1)
     SystemSettings.set('support_enabled', 0 if current else 1, updated_by=ADMIN_ID)
-    
+
     await query.message.reply_text(f"✅ الدعم: {'مفعل' if not current else 'معطل'}")
 
 
@@ -3073,7 +3264,7 @@ async def admin_channels(update: Update, context: ContextTypes.DEFAULT_TYPE):
     main_ch = ChannelSettings.get('main')
     support_ch = ChannelSettings.get('support')
     group_ch = ChannelSettings.get('group')
-    
+
     text = (
         f"📢 **إدارة القنوات**\n"
         f"━━━━━━━━━━━━━━━━━━\n"
@@ -3081,15 +3272,15 @@ async def admin_channels(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"• الدعم: `{support_ch}`\n"
         f"• المجموعة: `{group_ch or 'لم تحدد'}`\n"
     )
-    
+
     kb = InlineKeyboardMarkup([
         [InlineKeyboardButton("📢 تعديل القناة الرئيسية", callback_data="admin_ch_set_main")],
         [InlineKeyboardButton("🆘 تعديل الدعم", callback_data="admin_ch_set_support")],
         [InlineKeyboardButton("👥 تعديل المجموعة", callback_data="admin_ch_set_group")],
         [InlineKeyboardButton("🔙 رجوع", callback_data="admin_back_main")],
     ])
-    
-    await update.message.reply_text(
+
+    await update.effective_message.reply_text(
         text, parse_mode="Markdown", reply_markup=kb
     )
     return ADMIN_MAIN
@@ -3099,13 +3290,14 @@ async def admin_ch_set(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """بدء تعديل قناة معينة"""
     query = update.callback_query
     await query.answer()
-    
+
     if update.effective_user.id != ADMIN_ID:
         return
-    
+
     ch_type = query.data.replace("admin_ch_set_", "")
     context.user_data['editing_channel'] = ch_type
-    
+    context.user_data['awaiting'] = 'channel'
+
     await query.message.reply_text(
         f"📢 **تعديل القناة: {ch_type}**\n\n"
         f"أرسل الرابط أو المعرف الجديد:\n"
@@ -3121,15 +3313,15 @@ async def admin_ch_receive(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """استقبال القناة الجديدة والتحقق منها"""
     if update.effective_user.id != ADMIN_ID:
         return ADMIN_MAIN
-    
+
     text = update.message.text.strip()
-    
+
     if text in ("❌ إلغاء", "/cancel"):
         await update.message.reply_text("تم الإلغاء.", reply_markup=admin_main_keyboard())
         return ADMIN_MAIN
-    
+
     ch_type = context.user_data.get('editing_channel', 'main')
-    
+
     # تحقق من الصلاحية
     try:
         chat = await context.bot.get_chat(text)
@@ -3139,26 +3331,25 @@ async def admin_ch_receive(update: Update, context: ContextTypes.DEFAULT_TYPE):
             text="✅ تم ربط القناة بنجاح!"
         )
         await test.delete()
-        
+
         ChannelSettings.set(ch_type, text)
         await update.message.reply_text(
-            f"✅ **تم التحديث والتحقق**\n\n"
+            f"✅ تم التحديث والتحقق\n\n"
             f"📢 القناة: {chat.title}\n"
-            f"🆔 ID: `{chat.id}`\n"
+            f"🆔 ID: {chat.id}\n"
             f"🔗 النوع: {ch_type}",
-            parse_mode="Markdown",
             reply_markup=admin_main_keyboard()
         )
     except Exception as e:
         await update.message.reply_text(
-            f"❌ **فشل التحديث**\n\n"
+            f"❌ فشل التحديث\n\n"
             f"السبب: {str(e)[:200]}\n\n"
             f"تأكد من:\n"
             f"• البوت Admin في القناة\n"
             f"• الرابط صحيح",
             reply_markup=admin_main_keyboard()
         )
-    
+
     return ADMIN_MAIN
 
 
@@ -3169,21 +3360,21 @@ async def admin_broadcast_send(update: Update, context: ContextTypes.DEFAULT_TYP
     """إرسال رسالة لكل المشتركين"""
     if update.effective_user.id != ADMIN_ID:
         return ADMIN_MAIN
-    
+
     text = update.message.text
-    
+
     if text in ("❌ إلغاء", "/cancel"):
         await update.message.reply_text("تم الإلغاء.", reply_markup=admin_main_keyboard())
         return ADMIN_MAIN
-    
+
     status = await update.message.reply_text("📤 جاري الإرسال...")
-    
+
     # جلب كل المستخدمين
     with db_conn(SUBSCRIPTION_DB_NAME) as c:
         cur = c.cursor()
         cur.execute("SELECT user_id FROM users WHERE is_blocked = 0")
         users = [r[0] for r in cur.fetchall()]
-    
+
     sent = 0
     failed = 0
     for uid in users:
@@ -3193,12 +3384,11 @@ async def admin_broadcast_send(update: Update, context: ContextTypes.DEFAULT_TYP
             await asyncio.sleep(0.05)  # تجنب rate limit تيليجرام
         except Exception:
             failed += 1
-    
+
     await status.edit_text(
-        f"✅ **اكتملت الإذاعة**\n\n"
+        f"✅ اكتملت الإذاعة\n\n"
         f"📤 نجح: {sent}\n"
-        f"❌ فشل: {failed}",
-        parse_mode="Markdown"
+        f"❌ فشل: {failed}"
     )
     await update.message.reply_text("🏠", reply_markup=admin_main_keyboard())
     return ADMIN_MAIN
@@ -3209,11 +3399,11 @@ async def admin_broadcast_send(update: Update, context: ContextTypes.DEFAULT_TYP
 # ============================================
 async def admin_tickets(update: Update, context: ContextTypes.DEFAULT_TYPE):
     tickets = SupportSystem.get_open()
-    
+
     if not tickets:
-        await update.message.reply_text("لا توجد تذاكر مفتوحة.", reply_markup=admin_main_keyboard())
+        await update.effective_message.reply_text("لا توجد تذاكر مفتوحة.", reply_markup=admin_main_keyboard())
         return ADMIN_MAIN
-    
+
     text = "🆘 **التذاكر المفتوحة:**\n━━━━━━━━━━━━━━━━━━\n"
     kb_buttons = []
     for t in tickets[:10]:
@@ -3222,10 +3412,9 @@ async def admin_tickets(update: Update, context: ContextTypes.DEFAULT_TYPE):
         kb_buttons.append([
             InlineKeyboardButton(f"#{tid} @{uname or uid}", callback_data=f"admin_ticket_{tid}")
         ])
-    
-    await update.message.reply_text(
-        text,
-        parse_mode="Markdown",
+
+    await _safe_reply(
+        update.effective_message, text,
         reply_markup=InlineKeyboardMarkup(kb_buttons)
     )
     return ADMIN_MAIN
@@ -3234,12 +3423,12 @@ async def admin_tickets(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def admin_ticket_view(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
-    
+
     if update.effective_user.id != ADMIN_ID:
         return
-    
+
     tid = int(query.data.split('_')[-1])
-    
+
     with db_conn() as c:
         cur = c.cursor()
         cur.execute('''
@@ -3247,13 +3436,13 @@ async def admin_ticket_view(update: Update, context: ContextTypes.DEFAULT_TYPE):
             FROM support_tickets WHERE id = ?
         ''', (tid,))
         t = cur.fetchone()
-    
+
     if not t:
         await query.message.reply_text("❌ التذكرة غير موجودة.")
         return
-    
+
     uid, uname, subj, created, status, reply = t
-    
+
     text = (
         f"🆘 **تذكرة #{tid}**\n"
         f"━━━━━━━━━━━━━━━━━━\n"
@@ -3265,39 +3454,38 @@ async def admin_ticket_view(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
     if reply:
         text += f"━━━━━━━━━━━━━━━━━━\n✅ ردك: {reply}\n"
-    
+
     kb = InlineKeyboardMarkup([
         [InlineKeyboardButton("💬 رد", callback_data=f"admin_reply_{tid}")],
         [InlineKeyboardButton("🔙 رجوع", callback_data="admin_back_tickets")],
     ])
-    
-    await query.message.reply_text(text, parse_mode="Markdown", reply_markup=kb)
+
+    await _safe_reply(query.message, text, reply_markup=kb)
 
 
 async def admin_reply_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """`/reply <tid> <message>`"""
     if update.effective_user.id != ADMIN_ID:
         return
-    
+
     args = context.args
     if len(args) < 2:
         await update.message.reply_text("الاستخدام: `/reply <tid> <الرد>`", parse_mode="Markdown")
         return
-    
+
     try:
         tid = int(args[0])
         reply = " ".join(args[1:])
     except ValueError:
         await update.message.reply_text("❌ tid غير صالح")
         return
-    
+
     uid = SupportSystem.add_reply(tid, reply)
     if uid:
         try:
             await context.bot.send_message(
                 chat_id=uid,
-                text=f"📬 **رد الإدارة (#{tid})**\n\n{reply}",
-                parse_mode="Markdown"
+                text=f"📬 رد الإدارة (#{tid})\n\n{reply}"
             )
             await update.message.reply_text("✅ تم الإرسال")
         except Exception as e:
@@ -3314,7 +3502,7 @@ async def main_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await query.answer()
     data = query.data
     uid = update.effective_user.id
-    
+
     # نسخ التفاصيل
     if data.startswith("copy_"):
         target = data[5:]
@@ -3325,31 +3513,17 @@ async def main_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 parse_mode="Markdown"
             )
         return
-    
+
     # كل ما يلي للأدمن فقط
     if uid != ADMIN_ID:
         return
-    
+
     if data == "admin_refresh_stats":
         await admin_stats(update, context)
     elif data == "admin_back_main":
         await query.message.reply_text("🏠", reply_markup=admin_main_keyboard())
     elif data == "admin_back_users":
-        users = SubscriptionSystem.get_all_users(limit=20)
-        text = "👥 **آخر 20 مستخدم:**\n"
-        kb_buttons = []
-        for u in users:
-            uid_, uname, _, _, _, blocked, sub_name, _ = u
-            status = "🚫" if blocked else "✅"
-            text += f"{status} `{uid_}` @{uname or '—'} | {sub_name or 'بدون'}\n"
-            kb_buttons.append([
-                InlineKeyboardButton(f"{status} {uname or uid_}",
-                                      callback_data=f"admin_user_{uid_}")
-            ])
-        await query.message.reply_text(
-            text, parse_mode="Markdown",
-            reply_markup=InlineKeyboardMarkup(kb_buttons[:15])
-        )
+        await admin_users(update, context)
     elif data == "admin_back_codes":
         await admin_codes_menu(update, context)
     elif data == "admin_back_settings":
@@ -3390,13 +3564,20 @@ async def main_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await admin_ticket_view(update, context)
     elif data.startswith("admin_reply_"):
         tid = int(data.split('_')[-1])
-        context.user_data['reply_ticket'] = tid
+        context.user_data['awaiting'] = 'ticket_reply'
+        context.user_data['awaiting_target'] = tid
         await query.message.reply_text(
             f"💬 أرسل الرد على التذكرة #{tid}:",
             reply_markup=ReplyKeyboardMarkup([["❌ إلغاء"]], resize_keyboard=True)
         )
-    elif data == "admin_back_settings":
-        await admin_settings(update, context)
+    elif data.startswith("admin_msg_"):
+        target = int(data.split('_')[-1])
+        context.user_data['awaiting'] = 'msg_user'
+        context.user_data['awaiting_target'] = target
+        await query.message.reply_text(
+            f"💬 أرسل الرسالة للمستخدم {target}:",
+            reply_markup=ReplyKeyboardMarkup([["❌ إلغاء"]], resize_keyboard=True)
+        )
 
 
 # ============================================
@@ -3450,18 +3631,22 @@ async def gen_code_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
     sub_type = context.args[0]
-    count = int(context.args[1]) if len(context.args) > 1 else 1
-    
+    try:
+        count = max(1, min(100, int(context.args[1]))) if len(context.args) > 1 else 1
+    except ValueError:
+        await update.message.reply_text("❌ العدد غير صالح")
+        return
+
     if sub_type not in ActivationCodes.SUBSCRIPTION_TYPES:
         await update.message.reply_text("❌ نوع غير صالح")
         return
-    
+
     codes = []
     for _ in range(count):
         r = ActivationCodes.generate_code(sub_type, ADMIN_ID)
         if r:
             codes.append(r['code'])
-    
+
     text = f"🎫 **{len(codes)} كود ({sub_type}):**\n\n"
     for c in codes:
         text += f"`{c}`\n"
@@ -3488,7 +3673,7 @@ async def check_expiring_subscriptions(context: ContextTypes.DEFAULT_TYPE):
     """إشعار المستخدمين قبل انتهاء الاشتراك"""
     now = datetime.now()
     tomorrow = now + timedelta(days=1)
-    
+
     with db_conn(SUBSCRIPTION_DB_NAME) as c:
         cur = c.cursor()
         cur.execute('''
@@ -3498,7 +3683,7 @@ async def check_expiring_subscriptions(context: ContextTypes.DEFAULT_TYPE):
             AND end_date BETWEEN ? AND ?
         ''', (now.isoformat(), tomorrow.isoformat()))
         expiring = cur.fetchall()
-    
+
     for uid, name, end in expiring:
         try:
             end_dt = datetime.fromisoformat(end)
@@ -3615,7 +3800,9 @@ def login():
     if request.method == 'POST':
         u = request.form.get('username', '')
         p = request.form.get('password', '')
-        if u == ADMIN_USERNAME and hashlib.sha256(p.encode()).hexdigest() == ADMIN_PASSWORD:
+        pw_ok = secrets.compare_digest(hashlib.sha256(p.encode()).hexdigest(), ADMIN_PASSWORD)
+        user_ok = secrets.compare_digest(u.encode(), ADMIN_USERNAME.encode())
+        if user_ok and pw_ok:
             session['logged_in'] = True
             return redirect(url_for('admin_panel'))
         return render_template_string(ADMIN_LOGIN_HTML, error="بيانات خاطئة")
@@ -3653,14 +3840,14 @@ async def post_init(application: Application):
 # ============================================
 def main():
     init_all_dbs()
-    
+
     application = (
         Application.builder()
         .token(TOKEN)
         .post_init(post_init)
         .build()
     )
-    
+
     # ConversationHandler
     conv = ConversationHandler(
         entry_points=[
@@ -3680,7 +3867,7 @@ def main():
             CATEGORY_SELECTION: [MessageHandler(filters.TEXT & ~filters.COMMAND, handle_recommendation)],
             SUPPORT_MODE: [MessageHandler(filters.TEXT & ~filters.COMMAND, handle_support)],
             ACTIVATE_CODE_MODE: [MessageHandler(filters.TEXT & ~filters.COMMAND, handle_activate_code)],
-            
+
             # Admin states
             ADMIN_MAIN: [MessageHandler(filters.TEXT & ~filters.COMMAND, handle_admin_main)],
             ADMIN_BROADCAST: [MessageHandler(filters.TEXT & ~filters.COMMAND, admin_broadcast_send)],
@@ -3692,10 +3879,10 @@ def main():
             CommandHandler("stop", stop_command),
         ],
     )
-    
+
     application.add_handler(conv)
     application.add_handler(CallbackQueryHandler(main_callback))
-    
+
     # أوامر
     application.add_handler(CommandHandler("admin", start_admin))
     application.add_handler(CommandHandler("reply", admin_reply_command))
@@ -3704,7 +3891,7 @@ def main():
     application.add_handler(CommandHandler("gen_code", gen_code_command))
     application.add_handler(CommandHandler("account", my_account_command))
     application.add_handler(CommandHandler("referral", referral_command))
-    
+
     # Flask في thread
     def run_flask():
         app.telegram_app = application
@@ -3713,18 +3900,11 @@ def main():
         port = int(os.environ.get('PORT', 5000))
         print(f"🌐 Flask على المنفذ {port}")
         app.run(host='0.0.0.0', port=port, debug=False, use_reloader=False, threaded=True)
-    
+
     threading.Thread(target=run_flask, daemon=True).start()
-    
-    # إلغاء webhook
-    try:
-        asyncio.get_event_loop().run_until_complete(
-            application.bot.delete_webhook(drop_pending_updates=True)
-        )
-    except Exception:
-        pass
-    
+
     print("🚀 Bot + Flask started V8.0")
+    # run_polling يتولى إدارة الـ event loop، و drop_pending_updates يتجاوز التحديثات القديمة
     application.run_polling(drop_pending_updates=True)
 
 
