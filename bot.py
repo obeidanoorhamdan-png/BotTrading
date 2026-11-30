@@ -172,6 +172,10 @@ SETTINGS_META = {
     'limit_basic_chat': ('int', '🥉 دردشات Basic/يوم', -1, 10000, 10),
     'limit_pro_chat': ('int', '🥈 دردشات Pro/يوم', -1, 10000, 50),
     'limit_vip_chat': ('int', '🥇 دردشات VIP/يوم', -1, 10000, -1),
+    'limit_basic_recs': ('int', '🥉 توصيات Basic/يوم (-1 بلا حد)', -1, 10000, 10),
+    'limit_pro_recs': ('int', '🥈 توصيات Pro/يوم', -1, 10000, 40),
+    'limit_vip_recs': ('int', '🥇 توصيات VIP/يوم', -1, 10000, 200),
+    'limit_free_chat': ('int', '💬 دردشات غير المشتركين/يوم (0=مغلق)', 0, 1000, 5),
     'price_hourly': ('int', '💵 سعر ساعة', 0, 100000, 1),
     'price_daily': ('int', '💵 سعر يوم', 0, 100000, 3),
     'price_weekly': ('int', '💵 سعر أسبوع', 0, 100000, 15),
@@ -279,7 +283,9 @@ M = {  # key: (ar, en)
     'analyzing': ("🧠 **جاري تحليل الشارت...**\n⏳ 10-30 ثانية", "🧠 **Analyzing the chart...**\n⏳ 10-30 seconds"),
     'sub_required': ("⚠️ التحليل للمشتركين فقط.\n\n🔑 فعّل اشتراكك: /activate", "⚠️ Analysis is for subscribers only.\n\n🔑 Activate: /activate"),
     'trial_over': ("🎁 انتهت تحليلاتك التجريبية المجانية.\n\n🔑 فعّل اشتراكاً للمتابعة: /activate", "🎁 Your free trial analyses are over.\n\n🔑 Activate a subscription: /activate"),
-    'daily_limit': ("⛔ بلغت حدك اليومي ({limit} تحليل) لباقة {plan}.\nيتجدد الحد غداً (UTC) أو ارفع باقتك.", "⛔ You reached your daily limit ({limit} analyses) for {plan}.\nIt resets tomorrow (UTC) or upgrade your plan."),
+    'daily_limit': ("⛔ بلغت حدك اليومي ({limit} {what}) لباقة {plan}.\nيتجدد الحد غداً (UTC) أو ارفع باقتك.", "⛔ You reached your daily limit ({limit} {what}) for {plan}.\nIt resets tomorrow (UTC) or upgrade your plan."),
+    'analyzing_rec': ("📈 **جاري إعداد التوصية...**\n⏳ 10-30 ثانية", "📈 **Preparing the signal...**\n⏳ 10-30 seconds"),
+    'chat_free_note': ("ℹ️ متبقي لك {n} رسالة مجانية اليوم. للمزيد: /activate", "ℹ️ {n} free message(s) left today. For more: /activate"),
     'blocked': ("🚫 حسابك محظور. تواصل مع الإدارة.", "🚫 Your account is blocked. Contact support."),
     'img_fail': ("❌ فشل قراءة الصورة. حاول مرة أخرى.", "❌ Could not read the image. Try again."),
     'img_invalid': ("⚠️ الصورة غير صالحة للتحليل.\nأرسل لقطة أوضح تظهر فيها الشموع والأسعار والوقت.", "⚠️ The image is not valid for analysis.\nSend a clearer screenshot showing candles, prices and time."),
@@ -301,7 +307,7 @@ M = {  # key: (ar, en)
     'promo_points': ("🎁 تمت إضافة {n} نقطة إلى رصيدك.", "🎁 {n} points added to your balance."),
     'promo_percent': ("🎟 تم حفظ خصم {n}% لتجديدك القادم. أخبر الإدارة عند الشراء.", "🎟 {n}% discount saved for your next renewal. Tell support when buying."),
     'promo_bad': ("❌ الكود غير صالح أو مستخدم.", "❌ Invalid or already used code."),
-    'settings_hub': ("⚙️ **الإعدادات**\n\n⏱ {candle} | 🎯 {tt}\n{mode}\n🌍 {tz}\n🌐 {lang}", "⚙️ **Settings**\n\n⏱ {candle} | 🎯 {tt}\n{mode}\n🌍 {tz}\n🌐 {lang}"),
+    'settings_hub': ("⚙️ **الإعدادات**\n\n⏱ {candle} | 🎯 {tt}\n{mode}\n🌍 {tz}\n🌐 {lng}", "⚙️ **Settings**\n\n⏱ {candle} | 🎯 {tt}\n{mode}\n🌍 {tz}\n🌐 {lng}"),
     'candle_prompt': ("⏱ اختر سرعة الشموع:", "⏱ Choose candle speed:"),
     'time_prompt': ("✅ {c}\n\n🎯 اختر مدة الصفقة:", "✅ {c}\n\n🎯 Choose the trade duration:"),
     'saved': ("✅ تم الحفظ.", "✅ Saved."),
@@ -326,8 +332,8 @@ M = {  # key: (ar, en)
     'support_off': ("⚠️ الدعم معطل حالياً.", "⚠️ Support is disabled right now."),
     'support_sent': ("✅ تم إرسال رسالتك (#{tid}).", "✅ Your message was sent (#{tid})."),
     'channel_txt': ("📢 **قناتنا الرسمية:**\n\n{ch}\n🔗 {url}", "📢 **Our official channel:**\n\n{ch}\n🔗 {url}"),
-    'account': ("👤 **تفاصيل حسابك**\n\n🆔 ID: `{uid}`\n📛 الاسم: {name}\n🔗 Username: @{uname}\n━━━━━━━━━━━━━━━━━━\n💎 الاشتراك: {sub}{end}\n📈 تحليلات اليوم: {au}/{al}\n💬 دردشات اليوم: {cu}/{cl}\n{trial}━━━━━━━━━━━━━━━━━━\n📊 تحليلات: {an} | دردشات: {ch} | توصيات: {rc}\n🎯 نتائج الإشارات: ✅ {w} | ❌ {l} | ➖ {d} | نسبة النجاح: {wr}\n━━━━━━━━━━━━━━━━━━\n⭐ نقاطك: **{pts}** | 👥 إحالات: **{refs}**\n{disc}",
-                "👤 **Your account**\n\n🆔 ID: `{uid}`\n📛 Name: {name}\n🔗 Username: @{uname}\n━━━━━━━━━━━━━━━━━━\n💎 Subscription: {sub}{end}\n📈 Analyses today: {au}/{al}\n💬 Chats today: {cu}/{cl}\n{trial}━━━━━━━━━━━━━━━━━━\n📊 Analyses: {an} | Chats: {ch} | Signals: {rc}\n🎯 Signal results: ✅ {w} | ❌ {l} | ➖ {d} | Win rate: {wr}\n━━━━━━━━━━━━━━━━━━\n⭐ Points: **{pts}** | 👥 Referrals: **{refs}**\n{disc}"),
+    'account': ("👤 **تفاصيل حسابك**\n\n🆔 ID: `{uid}`\n📛 الاسم: {name}\n🔗 Username: @{uname}\n━━━━━━━━━━━━━━━━━━\n💎 الاشتراك: {sub}{end}\n📈 تحليلات اليوم: {au}/{al}\n📉 توصيات اليوم: {ru}/{rl}\n💬 دردشات اليوم: {cu}/{cl}\n{trial}━━━━━━━━━━━━━━━━━━\n📊 تحليلات: {an} | دردشات: {ch} | توصيات: {rc}\n🎯 نتائج الإشارات: ✅ {w} | ❌ {l} | ➖ {d} | نسبة النجاح: {wr}\n━━━━━━━━━━━━━━━━━━\n⭐ نقاطك: **{pts}** | 👥 إحالات: **{refs}**\n{disc}",
+                "👤 **Your account**\n\n🆔 ID: `{uid}`\n📛 Name: {name}\n🔗 Username: @{uname}\n━━━━━━━━━━━━━━━━━━\n💎 Subscription: {sub}{end}\n📈 Analyses today: {au}/{al}\n📉 Signals today: {ru}/{rl}\n💬 Chats today: {cu}/{cl}\n{trial}━━━━━━━━━━━━━━━━━━\n📊 Analyses: {an} | Chats: {ch} | Signals: {rc}\n🎯 Signal results: ✅ {w} | ❌ {l} | ➖ {d} | Win rate: {wr}\n━━━━━━━━━━━━━━━━━━\n⭐ Points: **{pts}** | 👥 Referrals: **{refs}**\n{disc}"),
     'referral': ("👥 **نظام الإحالة**\n\n⭐ نقاطك: {pts}\n👥 إحالاتك: {refs}\n🎁 مكافأة كل إحالة: {rp} نقطة\n\n🏅 **المكافآت المتدرجة:**\n{tiers}\n\n🔗 رابطك:\n`{link}`",
                  "👥 **Referral system**\n\n⭐ Points: {pts}\n👥 Referrals: {refs}\n🎁 Reward per referral: {rp} points\n\n🏅 **Tier rewards:**\n{tiers}\n\n🔗 Your link:\n`{link}`"),
     'redeem': ("🎁 **استبدال النقاط باشتراك**\n\n⭐ رصيدك: {pts}\n💱 سعر الساعة: {cost} نقطة\n\nاختر المدة:", "🎁 **Redeem points for subscription time**\n\n⭐ Balance: {pts}\n💱 Hour price: {cost} points\n\nChoose duration:"),
@@ -938,7 +944,7 @@ class SupportSystem:
 # ============================================
 class SignalStore:
     COLS = ("id, user_id, symbol, candle, trade_time, decision, confidence, entry, sl, tp1, tp2, tp3, "
-            "agreement, models_json, text, plan, lang, result, created_at")
+            "agreement, models_json, text, plan, lang, result, created_at, kind")
 
     @staticmethod
     def init_db():
@@ -950,16 +956,17 @@ class SignalStore:
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)''')
             c.execute("CREATE INDEX IF NOT EXISTS idx_signals_user ON signals(user_id, id)")
             c.commit()
+        ensure_column(DB_NAME, 'signals', 'kind', "TEXT DEFAULT 'analysis'")
 
     @staticmethod
-    def add(uid, symbol, frames, trade_time, p, agreement, models, text, plan, lang):
+    def add(uid, symbol, frames, trade_time, p, agreement, models, text, plan, lang, kind='analysis'):
         with db_conn() as c:
             cur = c.execute('''INSERT INTO signals (user_id, symbol, candle, trade_time, decision, confidence, entry, sl,
-                               tp1, tp2, tp3, agreement, models_json, text, plan, lang, created_at)
-                               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?, datetime('now'))''',
+                               tp1, tp2, tp3, agreement, models_json, text, plan, lang, kind, created_at)
+                               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?, datetime('now'))''',
                             (uid, symbol, ','.join(frames), trade_time, p.get('decision'), p.get('confidence'),
                              p.get('entry'), p.get('sl'), p.get('tp1'), p.get('tp2'), p.get('tp3'), agreement,
-                             json.dumps(models, ensure_ascii=False), text, plan, lang))
+                             json.dumps(models, ensure_ascii=False), text, plan, lang, kind))
             c.commit()
             return cur.lastrowid
 
@@ -980,7 +987,7 @@ class SignalStore:
     @staticmethod
     def recent(uid, n=10):
         with db_conn() as c:
-            return c.execute("SELECT id, symbol, decision, confidence, result, created_at FROM signals WHERE user_id = ? ORDER BY id DESC LIMIT ?", (uid, n)).fetchall()
+            return c.execute("SELECT id, symbol, decision, confidence, result, created_at, kind FROM signals WHERE user_id = ? ORDER BY id DESC LIMIT ?", (uid, n)).fetchall()
 
     @staticmethod
     def set_result(sid, uid, result):
@@ -1356,8 +1363,10 @@ def get_plan(uid):
     return 'trial' if trial_left(uid) > 0 else None
 
 
-def analysis_access(uid):
-    """(ok, reason, info)  reason ∈ blocked / daily_limit / trial_over / sub_required"""
+def analysis_access(uid, kind='analysis'):
+    """(ok, reason, info)  kind: analysis (تحليل صورة) | rec (توصية) — لكلٍّ حدّه اليومي"""
+    feat_limit = 'analyses' if kind == 'analysis' else 'recs'
+    feat_use = 'analysis' if kind == 'analysis' else 'rec'
     if Admins.is_admin(uid):
         return True, None, {'plan': 'vip', 'trial': False}
     if SubscriptionSystem.is_blocked(uid):
@@ -1365,8 +1374,8 @@ def analysis_access(uid):
     ok, _, det = SubscriptionSystem.check_subscription(uid)
     if ok:
         plan = det.get('plan') or DEFAULT_PLAN
-        limit = plan_limit(plan, 'analyses')
-        if limit >= 0 and Usage.today(uid, 'analysis') >= limit:
+        limit = plan_limit(plan, feat_limit)
+        if limit >= 0 and Usage.today(uid, feat_use) >= limit:
             return False, 'daily_limit', {'plan': plan, 'limit': limit}
         return True, None, {'plan': plan, 'trial': False}
     if SystemSettings.get('analysis_requires_subscription', 1) == 0:
@@ -1374,6 +1383,27 @@ def analysis_access(uid):
     if trial_left(uid) > 0:
         return True, None, {'plan': 'trial', 'trial': True}
     return False, ('trial_over' if (SystemSettings.get('trial_analyses', 0) or 0) > 0 else 'sub_required'), {}
+
+
+def chat_access(uid):
+    """الدردشة: المشترك حسب باقته، وغير المشترك له حصة يومية مجانية (limit_free_chat)"""
+    if Admins.is_admin(uid):
+        return True, None, {'plan': 'vip', 'limit': -1, 'free': False}
+    if SubscriptionSystem.is_blocked(uid):
+        return False, 'blocked', {}
+    ok, _, det = SubscriptionSystem.check_subscription(uid)
+    if ok:
+        plan = det.get('plan') or DEFAULT_PLAN
+        limit = plan_limit(plan, 'chat')
+        if limit >= 0 and Usage.today(uid, 'chat') >= limit:
+            return False, 'chat_limit', {'limit': limit}
+        return True, None, {'plan': plan, 'limit': limit, 'free': False}
+    limit = SystemSettings.get('limit_free_chat', 0) or 0
+    if limit <= 0:
+        return False, 'chat_only_sub', {}
+    if Usage.today(uid, 'chat') >= limit:
+        return False, 'chat_limit', {'limit': limit}
+    return True, None, {'plan': 'free', 'limit': limit, 'free': True}
 
 
 # ============================================
@@ -1636,6 +1666,9 @@ def get_market_session(uid=None, lang='ar'):
 
 
 def session_warnings(lang='ar', now=None, symbol=''):
+    s_up = (symbol or '').upper()
+    if 'OTC' in s_up or s_up == 'CHART':   # OTC/تحليل عام: جلسات السوق الحقيقي لا تنطبق
+        return []
     now = now or datetime.now(timezone.utc)
     wd, h = now.weekday(), now.hour + now.minute / 60
     ar = lang != 'en'
@@ -1777,131 +1810,121 @@ def mtf_frames(candle, trade_time, n):
 L = {
     'ar': dict(
         tech='📊 **التحليل الفني:**', protocol='بروتوكول الفشل الذاتي', valid='الصورة صالحة',
-        invalid='الصورة غير صالحة - يرجى إرسال صورة أوضح', platform_time='الوقت على المنصة',
-        structure='حالة الهيكل', liquidity='خريطة السيولة', pattern='نمط الشموع', seconds='الثواني المنقضية',
-        execs='🎯 **الإشارة التنفيذية:**', price='السعر الحالي', adj_entry='نقطة الدخول المعدلة',
-        candle_state='حالة الشمعة', decision='القرار الفني', strength='قوة الإشارة', entry_type='نوع الدخول',
-        entry_time='وقت الدخول', targets='💰 **الأهداف وإدارة المخاطر:**', entry='نقطة الدخول', tp1='TP1',
-        tp2='TP2', tp3='TP3', sl='وقف الخسارة', risk='⚠️ **إدارة المخاطر:**', conf='مستوى الثقة',
-        success='نسبة نجاح الصفقة المتوقعة', trap='تنبيه فخ السيولة', timing='⏳ **التوقيت المتوقع:**',
-        duration='المدة المتوقعة', peak='وقت الذروة المتوقع',
-        o_dec='شراء 🟢 / بيع 🔴 / كسر هيكلي 💥 / سحب سيولة 🔄 / انعكاس فوري 🔄 / فخ سيولة 🚨 / احتفاظ 🟡',
-        o_str='عالية جدا 💥 / عالية 🔥 / متوسطة ⚡ / ضعيفة ❄️', o_etype='دخول مباشر / إعادة اختبار / انعكاس فوري',
-        o_etime='فوري / بعد إغلاق الشمعة / بعد إعادة اختبار المستوى', o_cstate='مفتوحة / مغلقة',
-        o_prob='احتمالية: عالية/متوسطة/منخفضة', o_win='ممتاز/جيد/متوسط/ضعيف'),
+        invalid='الصورة غير صالحة - يرجى إرسال صورة أوضح', asset_seen='الأصل في الصورة',
+        platform_time='الوقت على المنصة', structure='حالة الهيكل', liquidity='خريطة السيولة', pattern='نمط الشموع',
+        execs='🎯 **الإشارة التنفيذية:**', recs='🎯 **التوصية:**', price='السعر الحالي', candle_state='حالة الشمعة',
+        decision='القرار الفني', strength='قوة الإشارة', entry_type='نوع الدخول', entry_time='وقت الدخول',
+        targets='💰 **الأهداف والوقف:**', entry='نقطة الدخول', tp1='TP1', tp2='TP2', tp3='TP3', sl='وقف الخسارة',
+        risk='⚠️ **المخاطر:**', conf='مستوى الثقة', trap='تنبيه فخ السيولة', timing='⏳ **التوقيت:**',
+        duration='المدة المتوقعة', reason='السبب'),
     'en': dict(
         tech='📊 **Technical analysis:**', protocol='Self-check protocol', valid='Image valid',
-        invalid='Image invalid - please send a clearer image', platform_time='Platform time',
-        structure='Structure', liquidity='Liquidity map', pattern='Candle pattern', seconds='Seconds elapsed',
-        execs='🎯 **Execution signal:**', price='Current price', adj_entry='Adjusted entry',
-        candle_state='Candle state', decision='Technical decision', strength='Signal strength', entry_type='Entry type',
-        entry_time='Entry timing', targets='💰 **Targets & risk management:**', entry='Entry point', tp1='TP1',
-        tp2='TP2', tp3='TP3', sl='Stop loss', risk='⚠️ **Risk management:**', conf='Confidence level',
-        success='Expected success rate', trap='Liquidity trap alert', timing='⏳ **Expected timing:**',
-        duration='Expected duration', peak='Expected peak time',
-        o_dec='Buy 🟢 / Sell 🔴 / Structure break 💥 / Liquidity sweep 🔄 / Instant reversal 🔄 / Liquidity trap 🚨 / Hold 🟡',
-        o_str='Very high 💥 / High 🔥 / Medium ⚡ / Low ❄️', o_etype='Direct entry / Retest / Instant reversal',
-        o_etime='Immediate / After candle close / After level retest', o_cstate='Open / Closed',
-        o_prob='probability: high/medium/low', o_win='Excellent/Good/Average/Weak'),
+        invalid='Image invalid - please send a clearer image', asset_seen='Asset in image',
+        platform_time='Platform time', structure='Structure', liquidity='Liquidity map', pattern='Candle pattern',
+        execs='🎯 **Execution signal:**', recs='🎯 **Recommendation:**', price='Current price', candle_state='Candle state',
+        decision='Technical decision', strength='Signal strength', entry_type='Entry type', entry_time='Entry timing',
+        targets='💰 **Targets & stop:**', entry='Entry point', tp1='TP1', tp2='TP2', tp3='TP3', sl='Stop loss',
+        risk='⚠️ **Risk:**', conf='Confidence level', trap='Liquidity trap alert', timing='⏳ **Timing:**',
+        duration='Expected duration', reason='Reason'),
 }
 H = {
-    'ar': dict(title='توصية Obeida Trading V' + VERSION, asset='الأصل', frame='الفريم', type='نوع الصفقة',
-               session='الجلسة', agree='اتفاق النماذج', models='النماذج', channel='القناة',
-               disclaimer='⚠️ إدارة رأس المال واجبة — ليست نصيحة مالية.', caution='🛡️ وضع الحذر',
-               rr='نسبة R:R', bad_levels='⚠️ المستويات المقترحة غير منطقية (الوقف/الأهداف) — لا تدخل قبل التحقق يدوياً.',
-               tie='⚠️ تضارب بين النماذج — القرار النهائي: انتظار.'),
-    'en': dict(title='Obeida Trading V' + VERSION + ' Signal', asset='Asset', frame='Timeframe', type='Trade type',
-               session='Session', agree='Model agreement', models='Models', channel='Channel',
-               disclaimer='⚠️ Manage your capital — not financial advice.', caution='🛡️ Cautious mode',
-               rr='R:R', bad_levels='⚠️ Suggested levels look illogical (SL/targets) — verify manually before entering.',
-               tie='⚠️ Models disagree — final decision: wait.'),
+    'ar': dict(title_a='تحليل شارت Obeida V' + VERSION, title_r='توصية Obeida V' + VERSION, asset='الأصل', frame='الفريم',
+               type='نوع الصفقة', session='الجلسة', agree='اتفاق النماذج', models='النماذج', channel='القناة',
+               disclaimer='⚠️ إدارة رأس المال واجبة — ليست نصيحة مالية.', caution='🛡️ وضع الحذر', rr='نسبة R:R',
+               bad_levels='⚠️ المستويات المقترحة غير منطقية (الوقف/الأهداف) — لا تدخل قبل التحقق يدوياً.',
+               tie='⚠️ تضارب بين النماذج — القرار النهائي: انتظار.', generic='من الصورة',
+               counted_no='ℹ️ لم يُحتسب من رصيدك: لا توجد إشارة واضحة.'),
+    'en': dict(title_a='Obeida Chart Analysis V' + VERSION, title_r='Obeida Signal V' + VERSION, asset='Asset', frame='Timeframe',
+               type='Trade type', session='Session', agree='Model agreement', models='Models', channel='Channel',
+               disclaimer='⚠️ Manage your capital — not financial advice.', caution='🛡️ Cautious mode', rr='R:R',
+               bad_levels='⚠️ Suggested levels look illogical (SL/targets) — verify manually before entering.',
+               tie='⚠️ Models disagree — final decision: wait.', generic='from image',
+               counted_no='ℹ️ Not counted against your quota: no clear signal.'),
 }
 DEC_LABEL = {'buy': ('شراء 🟢', 'Buy 🟢'), 'sell': ('بيع 🔴', 'Sell 🔴'), 'wait': ('انتظار 🟡', 'Wait 🟡')}
+WHAT_LABEL = {'analysis': ('تحليل', 'analyses'), 'rec': ('توصية', 'signals')}
 
 
 def lab_re(key):
     return '|'.join(re.escape(x) for x in {L['ar'][key], L['en'][key]})
 
 
-def build_prompt(symbol, frames, trade_time, session, lang, mode, n_images, tz='UTC'):
+def _example(kind, lang):
+    """مثال تنسيق (أرقامه وهمية) — يُثبّت أسلوب الرد: قصير، رقمي، حاسم"""
+    l = L[lang]
+    ar = lang == 'ar'
+    tp = [("سيولة قريبة", "مقاومة رئيسية", "سيولة خارجية"), ("near liquidity", "main resistance", "external liquidity")][0 if ar else 1]
+    rec = (f"• **{l['protocol']}:** {l['valid']}\n{l['recs']}\n"
+           f"• **{l['decision']}:** {'شراء 🟢' if ar else 'Buy 🟢'}\n• **{l['strength']}:** {'عالية 🔥' if ar else 'High 🔥'}\n"
+           f"• **{l['price']}:** 1.1992\n• **{l['entry']}:** 1.1990\n"
+           f"• 🎯 **TP1:** 1.2020\n• 🎯 **TP2:** 1.2060\n• 🎯 **TP3:** 1.2100\n• 🛑 **{l['sl']}:** 1.1955\n"
+           f"• **{l['conf']}:** 74\n• **{l['duration']}:** {'10-15 دقيقة' if ar else '10-15 min'}\n"
+           f"• **{l['reason']}:** {'كسر هيكلي صاعد وإعادة اختبار الدعم وسيولة فوق القمة' if ar else 'Bullish BOS, support retest, liquidity above the high'}")
+    if kind == 'rec':
+        return rec
+    return (f"{l['tech']}\n• **{l['protocol']}:** {l['valid']}\n• **{l['platform_time']}:** 13:54\n"
+            f"• **{l['structure']}:** {'صاعد؛ قمم وقيعان أعلى والفريم الأعلى متوافق' if ar else 'Bullish; higher highs/lows, higher TF aligned'}\n"
+            f"• **{l['liquidity']}:** {'BSL فوق 1.2020 / SSL تحت 1.1950 / FVG عند 1.1985' if ar else 'BSL above 1.2020 / SSL below 1.1950 / FVG at 1.1985'}\n"
+            f"• **{l['pattern']}:** {'ابتلاع شرائي عند الدعم' if ar else 'Bullish engulfing at support'}\n\n"
+            f"{l['execs']}\n• **{l['price']}:** 1.1992\n• **{l['candle_state']}:** {'مفتوحة خضراء' if ar else 'Open, green'}\n"
+            f"• **{l['decision']}:** {'شراء 🟢' if ar else 'Buy 🟢'}\n• **{l['strength']}:** {'عالية 🔥' if ar else 'High 🔥'}\n"
+            f"• **{l['entry_type']}:** {'إعادة اختبار' if ar else 'Retest'}\n• **{l['entry_time']}:** {'بعد إغلاق الشمعة' if ar else 'After candle close'}\n\n"
+            f"{l['targets']}\n• **{l['entry']}:** 1.1990\n• 🎯 **TP1:** 1.2020 — {tp[0]}\n• 🎯 **TP2:** 1.2060 — {tp[1]}\n"
+            f"• 🎯 **TP3:** 1.2100 — {tp[2]}\n• 🛑 **{l['sl']}:** 1.1955 — {'تحت آخر قاع هيكلي' if ar else 'below last swing low'}\n\n"
+            f"{l['risk']}\n• **{l['conf']}:** 74\n• **{l['trap']}:** {'غير نشط' if ar else 'inactive'}\n\n"
+            f"{l['timing']}\n• **{l['duration']}:** {'10-15 دقيقة' if ar else '10-15 min'}")
+
+
+def build_prompt(symbol, frames, trade_time, session, lang, mode, n_images, tz='UTC', kind='analysis'):
     l = L[lang]
     dur = DURATION_LABELS.get(trade_time, (trade_time, trade_time))[1 if lang == 'en' else 0]
     multi = ''
     if n_images > 1:
         multi = (f"\n📚 الصور المرفقة ({n_images}) هي نفس الأصل بفريمات مختلفة بالترتيب: {', '.join(frames)}. "
-                 f"استخدم الفريم الأعلى لتحديد الاتجاه والسيولة والأدنى لتوقيت الدخول، واذكر توافق الفريمات في حالة الهيكل.")
+                 f"الفريم الأعلى يحدد الاتجاه والسيولة والأدنى يحدد توقيت الدخول؛ ولا تتجاهل أي صورة.")
     caution = ''
     if mode == 'caution':
-        caution = ("\n🛡️ **وضع الحذر مفعّل:** لا تعطِ شراء/بيع إلا إذا كانت الثقة ≥ 75 والهيكل متوافق مع السيولة "
-                   "والمساحة حتى TP1 ≥ 1.5 ضعف المخاطرة؛ وإلا فالقرار احتفاظ. اجعل وقف الخسارة محافظاً وكل سطر مختصراً.")
-    lang_rule = '' if lang == 'ar' else "\n🌐 Write the ENTIRE answer in English, using exactly the English labels in the format below."
-    return f"""أنت محلل هيكلي منطقي خبير في SMC / Wyckoff / Volume Profile ومدقق فخاخ السيولة. تحليلك دقيق وصادق، لا تجامل، ولا تخترع أرقاماً.
+        caution = ("\n🛡️ **وضع الحذر:** لا تعطِ شراء/بيع إلا إذا كانت الثقة ≥ 75 والمساحة حتى TP1 ≥ 1.5 ضعف المخاطرة؛ "
+                   "وإلا اجعل القرار احتفاظ. اجعل الوقف محافظاً.")
+    lang_rule = '' if lang == 'ar' else "\n🌐 Write the ENTIRE answer in English with exactly the English labels shown in the example."
+    seen = ''
+    if kind == 'analysis' and symbol == 'CHART':
+        seen = f"\n- أضف بعد سطر «{l['protocol']}» سطراً **{l['asset_seen']}:** باسم الأصل والفريم كما يظهران في الصورة."
+    what = ("توصية تنفيذية مختصرة جاهزة للدخول" if kind == 'rec' else "تحليل فني منظم للشارت")
+    return f"""أنت محلل أسواق محترف (SMC / Wyckoff / Price Action). المطلوب: {what}.
 
-📋 **بيانات الجلسة:**
-- الأصل: {symbol}
-- الفريم/الفريمات: {', '.join(frames)}
-- نوع الصفقة: {dur}
-- الجلسة: {session['session']} ({session['utc_time']}) — التقلب: {session['volatility']}
-- المنطقة الزمنية للمستخدم: {tz}{multi}{caution}{lang_rule}
+📋 **بيانات الجلسة:** الأصل: {symbol} | الفريم/الفريمات: {', '.join(frames)} | نوع الصفقة: {dur}
+الجلسة: {session['session']} ({session['utc_time']}) — التقلب: {session['volatility']} | منطقة المستخدم: {tz}{multi}{caution}{lang_rule}
 
-🔍 **منهج التحليل (اعتمد على نظرك للصورة فقط):**
-1) تحقق من صلاحية الصورة (شموع + أسعار + وقت).
-2) حدّد الهيكل: آخر 3 قمم (HH/HL) وآخر 3 قيعان (LH/LL).
-3) خريطة السيولة: BSL / SSL / Inducement / FVG وهل تدعم الاتجاه.
-4) Order Block النشط وقرب السعر من مستويات مؤسسية.
-5) ميّز الكسر الحقيقي (BOS) من الوهمي وسحب السيولة (Sweep / CHoCH).
-6) قيّم الزخم: استنفادي أم استمراري؟ الذيول = رفض سعري؟
-7) تحقق من المساحة السعرية حتى TP1 قبل أقرب مستوى معاكس وإلا خفّض الثقة.
-8) اذكر نمط الشموع المكتشف إن وُجد (ابتلاع، مطرقة، نجمة، دوجي...).
+🧭 **قواعد القرار (إلزامية):**
+1) إذا كانت الصورة صالحة فيجب أن تعطي **اتجاهاً (شراء أو بيع) مع أرقام كاملة**: دخول ووقف وTP1 وTP2 وTP3 وثقة رقمية. الميل المرجّح أفضل من الحياد.
+2) «احتفاظ» مسموح فقط إذا كان السعر في نطاق عرضي ضيق بلا أي ميل؛ وحتى حينها اكتب خطة مشروطة بأرقام (مثال: شراء فوق X ووقف Y).
+3) عدم اليقين **يخفّض رقم الثقة** ولا يلغي الإشارة. الثقة رقم دائماً (0-100).
+4) الأرقام من محور السعر الظاهر في الصورة: الوقف خلف آخر قمة/قاع هيكلي، والأهداف عند أقرب سيولة/مقاومة/دعم ظاهرة. منطق المستويات: شراء ⇒ وقف < دخول < TP1 ≤ TP2 ≤ TP3، وبيع العكس.
+5) لا تكتب «—» إلا لرقم غير مقروء فعلاً. لا تخترع أسعاراً غير ظاهرة.
+6) الزخم وحده ليس أماناً: الشموع القوية عند قمة/قاع قد تعني استنفاداً؛ الذيول الطويلة = رفض سعري؛ انتبه لسحب السيولة والكسر الوهمي.
+7) إن كانت الصورة غير صالحة (لا شموع/أسعار واضحة) اكتب سطر «{l['protocol']}» بقيمة «{l['invalid']}» فقط.
 
-🛡️ **قواعد احترافية:**
-- الزخم وحده ليس أماناً؛ الشموع القوية عند قمة/قاع/مقاومة قد تكون استنفاداً أو فخاً.
-- الذيل العاكس القوي = رفض سعري. لا تجامل السوق: إشارة خاطئة أسوأ من احتفاظ صادق.
-- منطق المستويات: في الشراء الوقف < الدخول < TP1 ≤ TP2 ≤ TP3، وفي البيع العكس.
-
+✍️ **الأسلوب:** كل سطر قصير (حتى 15 كلمة)، بلا أقواس مربعة، بلا فقرات، بلا شرح خارج التنسيق، بنفس العناوين والترتيب والرموز.{seen}
+📌 هذا مثال للتنسيق فقط (أرقامه وهمية ولا تُنسخ):
 ━━━━━━━━━━━━━━━━━━
-📤 **أجب بالتنسيق التالي حرفياً (سيُنشر كما هو؛ الكود يضيف العنوان والتذييل بنفسه):**
-
-{l['tech']}
-• **{l['protocol']}:** [{l['valid']} / {l['invalid']}]
-• **{l['platform_time']}:** [HH:MM]
-• **{l['structure']}:** [..] + (4/4: yes/no)
-• **{l['liquidity']}:** [Inducement] + [BSL/SSL] + [FVG]
-• **{l['pattern']}:** [..]
-• **{l['seconds']}:** [X]
-
-{l['execs']}
-• **{l['price']}:** [..]
-• **{l['adj_entry']}:** [..]
-• **{l['candle_state']}:** [{l['o_cstate']}] — [..]
-• **{l['decision']}:** [{l['o_dec']}]
-• **{l['strength']}:** [{l['o_str']}]
-• **{l['entry_type']}:** [{l['o_etype']}]
-• **{l['entry_time']}:** [{l['o_etime']}]
-
-{l['targets']}
-• **{l['entry']}:** [..]
-• 🎯 **{l['tp1']}:** [..] — [..] — [{l['o_prob']}]
-• 🎯 **{l['tp2']}:** [..] — [..] — [{l['o_prob']}]
-• 🎯 **{l['tp3']}:** [..] — [..] — [{l['o_prob']}]
-• 🛑 **{l['sl']}:** [..] — [..]
-
-{l['risk']}
-• **{l['conf']}:** [0-100]٪
-• **{l['success']}:** [XX]% — [{l['o_win']}]
-• 🚨 **{l['trap']}:** [..]
-
-{l['timing']}
-• **{l['duration']}:** [..]
-• **{l['peak']}:** [..]
-
-⚠️ **قواعد صارمة:**
-1. استخدم الأرقام الظاهرة في الشارت فقط ولا تخترع أسعاراً.
-2. اكتب الأرقام بدون رموز عملات (1.0875 وليس $1.0875).
-3. حافظ على نفس العناوين والترتيب والرموز. لا تكتب خارج التنسيق (لا شرح ولا JSON).
-4. إذا لم تجد رقماً اكتب "—" بدل التخمين.
-5. إذا كانت الصورة غير صالحة اكتب سطر "{l['protocol']}" فقط ولا تكمل.
+{_example(kind, lang)}
+━━━━━━━━━━━━━━━━━━
+اكتب الآن إجابتك بنفس التنسيق باستخدام أرقام الصورة الفعلية.
 """
+
+
+def tidy_model_text(raw):
+    """ينظّف رد النموذج: يزيل الأقواس الزائدة حول القيم ويقصّ الأسطر الطويلة جداً"""
+    out = []
+    for line in (raw or '').split('\n'):
+        line = line.rstrip()
+        line = re.sub(r'(:\*\*|:|：)\s*\[([^\[\]]+)\]\s*$', r'\1 \2', line)
+        if len(line) > 260:
+            cut = max(line.rfind('؛', 0, 255), line.rfind('.', 0, 255), line.rfind(';', 0, 255))
+            line = (line[:cut] if cut > 120 else line[:255]).rstrip() + '…'
+        out.append(line)
+    return "\n".join(out).strip()
 
 
 # ============================================
@@ -2057,12 +2080,14 @@ def compute_consensus(results):
     return {'primary': primary, 'group': group, 'agree': 0 if tie else best_n, 'total': len(oks), 'tie': tie}
 
 
-def build_header(lang, decision, symbol, frames, trade_time, session, tz, mode):
+def build_header(lang, decision, symbol, frames, trade_time, session, tz, mode, kind='analysis', seen=None):
     h = H[lang]
     emoji = {'buy': '🟢', 'sell': '🔴'}.get(decision, '🟡')
     dur = DURATION_LABELS.get(trade_time, (trade_time, trade_time))[1 if lang == 'en' else 0]
-    lines = [f"{emoji} **{h['title']}** {emoji}", "━━━━━━━━━━━━━━━━━━",
-             f"💎 **{h['asset']}:** {symbol}", f"⏱️ **{h['frame']}:** {', '.join(frames)}",
+    shown = (seen or h['generic']) if symbol == 'CHART' else symbol
+    icon = '📊' if kind == 'analysis' else '📈'
+    lines = [f"{emoji} {icon} **{h['title_a'] if kind == 'analysis' else h['title_r']}** {emoji}", "━━━━━━━━━━━━━━━━━━",
+             f"💎 **{h['asset']}:** {shown}", f"⏱️ **{h['frame']}:** {', '.join(frames)}",
              f"🎯 **{h['type']}:** {dur}", f"🌍 **{h['session']}:** {session['session']} — {session['volatility']}",
              f"🕐 **UTC:** {session['utc_time']} | **{tz}:** {session['local_time']}"]
     if mode == 'caution':
@@ -2365,6 +2390,8 @@ def kb_locked(uid, lang):
     rows = []
     if trial_left(uid) > 0:
         rows.append([k('analyze'), k('recommend')])
+    if (SystemSettings.get('limit_free_chat', 0) or 0) > 0:
+        rows.append([k('chat'), k('calc')])
     rows += [[k('activate'), k('account')], [k('redeem'), k('top')], [k('settings'), k('referral')], [k('support'), k('channel')]]
     return ReplyKeyboardMarkup(rows, resize_keyboard=True)
 
@@ -2413,15 +2440,17 @@ def signal_kb(sid, lang, plan, p):
     return InlineKeyboardMarkup(rows)
 
 
-async def run_analysis(update, context, image_paths, symbol, frames, trade_time, wait_msg=None):
+async def run_analysis(update, context, image_paths, symbol, frames, trade_time, wait_msg=None, kind='analysis'):
+    """kind='analysis': تحليل شارت مفصّل من صورة المستخدم | kind='rec': توصية مختصرة من شارت مسحوب تلقائياً"""
     uid = update.effective_user.id
     message = update.effective_message
     lang = get_lang(uid)
-    ok, reason, info = analysis_access(uid)
+    i = 1 if lang == 'en' else 0
+    ok, reason, info = analysis_access(uid, kind)
     if wait_msg is None:
-        wait_msg = await _safe_reply(message, tr('analyzing', lang))
+        wait_msg = await _safe_reply(message, tr('analyzing' if kind == 'analysis' else 'analyzing_rec', lang))
     if not ok:
-        await _deliver(message, wait_msg, tr(reason, lang, limit=info.get('limit'), plan=plan_name(info.get('plan'), lang)))
+        await _deliver(message, wait_msg, tr(reason, lang, limit=info.get('limit'), plan=plan_name(info.get('plan'), lang), what=WHAT_LABEL[kind][i]))
         return None
     plan = info['plan']
     compressed = []
@@ -2438,14 +2467,14 @@ async def run_analysis(update, context, image_paths, symbol, frames, trade_time,
         mode, tz = st['analysis_mode'], st['country_timezone']
         session = get_market_session(uid, lang)
         news = await loop.run_in_executor(None, upcoming_high_impact, symbol, SystemSettings.get('news_warning_minutes', 45))
-        prompt = build_prompt(symbol, frames, trade_time, session, lang, mode, len(b64s), tz)
+        prompt = build_prompt(symbol, frames, trade_time, session, lang, mode, len(b64s), tz, kind)
         results = await asyncio.gather(*[_call_model(m, prompt, b64s) for m in ANALYSIS_MODELS])
 
         recs = []
         for r in results:
             rec = {'model': r['model'], 'ok': bool(r.get('ok')), 'kind': r.get('error_kind'), 'error': r.get('error')}
             if r.get('ok'):
-                raw = clean_model_text(r['content'])
+                raw = tidy_model_text(clean_model_text(r['content']))
                 if is_invalid_image(raw):
                     rec.update(ok=False, invalid=True)
                 else:
@@ -2458,12 +2487,12 @@ async def run_analysis(update, context, image_paths, symbol, frames, trade_time,
             if any(r.get('invalid') for r in recs):
                 await _deliver(message, wait_msg, tr('img_invalid', lang))
                 return None
-            kind = next((r['kind'] for r in recs if r.get('kind')), 'unknown')
+            ekind = next((r['kind'] for r in recs if r.get('kind')), 'unknown')
             detail = next((r['error'] for r in recs if r.get('error')), '')
             _error_times.append(time.time())
-            log.error("analysis failed kind=%s %s", kind, detail)
-            await _deliver(message, wait_msg, tr('err_' + kind if ('err_' + kind) in M else 'err_unknown', lang))
-            await _alert_admin_provider(context, kind, detail)
+            log.error("analysis failed kind=%s %s", ekind, detail)
+            await _deliver(message, wait_msg, tr('err_' + ekind if ('err_' + ekind) in M else 'err_unknown', lang))
+            await _alert_admin_provider(context, ekind, detail)
             return None
 
         primary = recs[cons['primary']]
@@ -2475,15 +2504,22 @@ async def run_analysis(update, context, image_paths, symbol, frames, trade_time,
         if decision == 'wait':
             p['levels_valid'] = False
 
+        seen = None
+        if symbol == 'CHART':
+            seen = _field(strip_md(primary['raw']), 'asset_seen')
+            if seen:
+                seen = seen.strip(' []*')[:40]
+                if seen in ('—', '-', ''):
+                    seen = None
+
         h = H[lang]
-        dl = DEC_LABEL[decision][1 if lang == 'en' else 0]
+        dl = DEC_LABEL[decision][i]
         agree_txt = f"{cons['agree']}/{cons['total']}"
-        parts = [build_header(lang, decision, symbol, frames, trade_time, session, tz, mode),
+        parts = [build_header(lang, decision, symbol, frames, trade_time, session, tz, mode, kind, seen),
                  f"🤝 **{h['agree']}:** {agree_txt} — {dl}"]
         if cons['tie']:
             parts.append(h['tie'])
-        parts.append("")
-        parts.append(primary['raw'])
+        parts += ["", primary['raw']]
         extras = [rr_block(p, lang)] if decision in ('buy', 'sell') else []
         extras += news_lines(news, lang) + session_warnings(lang, symbol=symbol)
         extras = [e for e in extras if e]
@@ -2492,32 +2528,40 @@ async def run_analysis(update, context, image_paths, symbol, frames, trade_time,
         footer = ["━━━━━━━━━━━━━━━━━━", f"🤖 **{h['models']}:** `{', '.join(r['model'] for r in recs if r['ok'])}`",
                   f"📢 **{h['channel']}:** `{ChannelSettings.get('main')}`", h['disclaimer']]
         text_core = "\n".join(parts)
-        final = text_core + "\n" + "\n".join(footer)
+
+        # لا يُحتسب من الرصيد/التجربة إلا الإشارات الواضحة (شراء/بيع)
+        counted = decision in ('buy', 'sell')
+        notes = []
+        if counted:
+            if info.get('trial'):
+                consume_trial(uid)
+                left = trial_left(uid)
+                notes.append(tr('trial_line' if left > 0 else 'trial_over', lang, n=left))
+        else:
+            notes.append(h['counted_no'])
+        final = text_core + "\n" + "\n".join(footer) + ("\n" + "\n".join(notes) if notes else '')
 
         slim = [{k: v for k, v in r.items() if k != 'raw'} for r in recs]
-        sid = SignalStore.add(uid, symbol, frames, trade_time, p, agree_txt, slim, text_core, plan, lang)
-        for i, cpath in enumerate(compressed):
+        sid = SignalStore.add(uid, symbol if symbol != 'CHART' else (seen or 'CHART'), frames, trade_time, p, agree_txt, slim, text_core, plan, lang, kind)
+        for idx, cpath in enumerate(compressed):
             try:
-                shutil.copy2(cpath, keep_path(sid, i))
+                shutil.copy2(cpath, keep_path(sid, idx))
             except Exception:
                 pass
+        await _deliver(message, wait_msg, final, signal_kb(sid, lang, plan, p))
 
-        left_line = ''
-        if info.get('trial'):
-            consume_trial(uid)
-            left_line = "\n" + tr('trial_line', lang, n=trial_left(uid))
-        await _deliver(message, wait_msg, final + left_line, signal_kb(sid, lang, plan, p))
+        if counted:
+            Usage.inc(uid, 'analysis' if kind == 'analysis' else 'rec')
+            SubscriptionSystem.increment_usage(uid, ANALYSIS_FEATURE if kind == 'analysis' else 'recommendation')
+            ReferralSystem.add_points(uid, SystemSettings.get('analysis_points', 1), kind)
 
-        Usage.inc(uid, 'analysis')
-        SubscriptionSystem.increment_usage(uid, ANALYSIS_FEATURE)
-        ReferralSystem.add_points(uid, SystemSettings.get('analysis_points', 1), 'analysis')
-
-        if (SystemSettings.get('channel_auto_post', 1) == 1 and decision in ('buy', 'sell')
+        # القناة: التوصيات فقط (تحليلات الصور خاصة بصاحبها)
+        if (kind == 'rec' and SystemSettings.get('channel_auto_post', 1) == 1 and decision in ('buy', 'sell')
                 and (p['confidence'] or 0) >= SystemSettings.get('channel_min_confidence', 85)):
             channel = ChannelSettings.get('main')
             if channel:
                 try:
-                    for ch in split_text(final):
+                    for ch in split_text(text_core + "\n" + "\n".join(footer)):
                         await _send(context.bot, channel, ch)
                 except Exception as e:
                     log.warning("channel post: %s", e)
@@ -2586,9 +2630,10 @@ async def return_to_main(update, context):
     return MAIN_MENU
 
 
-async def deny_access(message, lang, reason, info=None):
+async def deny_access(message, lang, reason, info=None, kind='analysis'):
     info = info or {}
-    await _safe_reply(message, tr(reason, lang, limit=info.get('limit'), plan=plan_name(info.get('plan'), lang)))
+    await _safe_reply(message, tr(reason, lang, limit=info.get('limit'), plan=plan_name(info.get('plan'), lang),
+                                  what=WHAT_LABEL[kind][1 if lang == 'en' else 0]))
 
 
 # ============================================
@@ -2647,9 +2692,10 @@ async def handle_main_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return await calc_start_text(update, context)
 
     if B('analyze') or B('recommend'):
-        ok, reason, info = analysis_access(uid)
+        kind = 'analysis' if B('analyze') else 'rec'
+        ok, reason, info = analysis_access(uid, kind)
         if not ok:
-            await deny_access(msg, lang, reason, info)
+            await deny_access(msg, lang, reason, info, kind)
             return MAIN_MENU
         if B('analyze'):
             kb = [[c] for c in CATEGORIES] + [[kl('skip', lang)], [kl('home', lang)]]
@@ -2660,8 +2706,9 @@ async def handle_main_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return RECOMMENDATION_MODE
 
     if B('chat'):
-        if not is_subscribed(uid):
-            await _safe_reply(msg, tr('chat_only_sub', lang), reply_markup=kb_for(uid, lang))
+        ok, reason, info = chat_access(uid)
+        if not ok:
+            await _safe_reply(msg, tr(reason, lang, limit=info.get('limit')), reply_markup=kb_for(uid, lang))
             return MAIN_MENU
         await _safe_reply(msg, tr('chat_prompt', lang), reply_markup=kb_simple(lang, 'stopchat'))
         return CHAT_MODE
@@ -2700,7 +2747,7 @@ async def show_my_account(update, context):
     sg = SignalStore.stats(uid)
     disc = Promo.get_discount(uid)
     text = tr('account', lang, uid=uid, name=user.first_name or '—', uname=user.username or '—', sub=sub, end=end_info,
-              au=Usage.today(uid, 'analysis'), al=lim('analyses'), cu=Usage.today(uid, 'chat'), cl=lim('chat'), trial=trial,
+              au=Usage.today(uid, 'analysis'), al=lim('analyses'), ru=Usage.today(uid, 'rec'), rl=lim('recs'), cu=Usage.today(uid, 'chat'), cl=lim('chat'), trial=trial,
               an=stats.get(ANALYSIS_FEATURE, 0) + stats.get('chart_analysis_3models', 0), ch=stats.get('chat', 0),
               rc=stats.get('recommendation', 0), w=sg['win'], l=sg['loss'], d=sg['draw'], wr=sg['winrate'],
               pts=ReferralSystem.get_points(uid), refs=ReferralSystem.get_referral_count(uid),
@@ -2751,8 +2798,8 @@ async def show_history(msg, uid, lang):
         return
     icon = {'win': '✅', 'loss': '❌', 'draw': '➖', None: '⏳'}
     text = tr('history_title', lang)
-    for sid, sym, dec, conf, res, created in rows:
-        text += f"#{sid} {sym} {DEC_LABEL.get(dec, DEC_LABEL['wait'])[1 if lang == 'en' else 0]} | {conf if conf is not None else '—'}% | {icon.get(res, '⏳')} | {str(created)[:16]}\n"
+    for sid, sym, dec, conf, res, created, knd in rows:
+        text += f"#{sid} {'📈' if knd == 'rec' else '📊'} {sym} {DEC_LABEL.get(dec, DEC_LABEL['wait'])[1 if lang == 'en' else 0]} | {conf if conf is not None else '—'}% | {icon.get(res, '⏳')} | {str(created)[:16]}\n"
     sg = SignalStore.stats(uid)
     text += f"\n🎯 ✅ {sg['win']} | ❌ {sg['loss']} | ➖ {sg['draw']} | {sg['winrate']}"
     await _safe_reply(msg, text)
@@ -2769,7 +2816,7 @@ async def show_settings_hub(update, context):
     kb = ReplyKeyboardMarkup([[kl('set_candle', lang), kl('set_mode', lang)], [kl('set_tz', lang), kl('set_lang', lang)],
                               [kl('home', lang)]], resize_keyboard=True)
     await _safe_reply(update.effective_message, tr('settings_hub', lang, candle=st['candle'], tt=st['trade_time'], mode=mode,
-                                                    tz=st['country_timezone'], lang='العربية' if lang == 'ar' else 'English'), reply_markup=kb)
+                                                    tz=st['country_timezone'], lng='العربية' if lang == 'ar' else 'English'), reply_markup=kb)
     return SETTINGS_HUB
 
 
@@ -3049,15 +3096,10 @@ async def handle_chat_message(update, context):
     lang = get_lang(uid)
     if is_btn(text, 'stopchat') or is_btn(text, 'home'):
         return await return_to_main(update, context)
-    ok, _, det = SubscriptionSystem.check_subscription(uid)
-    if not ok and not Admins.is_admin(uid):
-        await _safe_reply(msg, tr('chat_only_sub', lang))
+    ok, reason, info = chat_access(uid)
+    if not ok:
+        await _safe_reply(msg, tr(reason, lang, limit=info.get('limit')))
         return await return_to_main(update, context)
-    plan = 'vip' if Admins.is_admin(uid) else det.get('plan')
-    limit = plan_limit(plan, 'chat')
-    if limit >= 0 and Usage.today(uid, 'chat') >= limit:
-        await _safe_reply(msg, tr('chat_limit', lang, limit=limit))
-        return CHAT_MODE
     if not rate_limiter.is_allowed(uid):
         await _safe_reply(msg, tr('rate_limited', lang))
         return CHAT_MODE
@@ -3066,20 +3108,32 @@ async def handle_chat_message(update, context):
     hist = context.user_data.setdefault('chat_hist', [])
     system = ("أنت Obeida Trading مساعد ذكي شامل. أجب بالعربية بوضوح وتنظيم." if lang == 'ar'
               else "You are Obeida Trading, a helpful assistant. Answer clearly in English.")
-    body = {"model": MODEL_CHAT, "max_tokens": 2000, "temperature": 0.15,
-            "messages": [{"role": "system", "content": system}] + hist[-6:] + [{"role": "user", "content": text}]}
-    res = await _chat_call(body, timeout=60)
-    if res['ok']:
+    res = None
+    for model in dict.fromkeys([MODEL_CHAT] + ANALYSIS_MODELS):      # احتياطي: إن فشل نموذج الدردشة جرّب نماذج أخرى
+        body = {"model": model, "max_tokens": 2000, "temperature": 0.3,
+                "messages": [{"role": "system", "content": system}] + hist[-6:] + [{"role": "user", "content": text}]}
+        res = await _chat_call(body, timeout=60)
+        if res['ok']:
+            break
+    if res and res['ok']:
         hist += [{"role": "user", "content": text}, {"role": "assistant", "content": res['content'][:2000]}]
         del hist[:-8]
-        await _deliver(msg, wait, res['content'])
+        extra = ''
+        if info.get('free'):
+            extra = "\n\n" + tr('chat_free_note', lang, n=max(0, info['limit'] - Usage.today(uid, 'chat') - 1))
+        await _deliver(msg, wait, res['content'] + extra)
         Usage.inc(uid, 'chat')
         SubscriptionSystem.increment_usage(uid, 'chat')
         ReferralSystem.add_points(uid, SystemSettings.get('chat_points', 1), 'chat')
     else:
+        ek = (res or {}).get('error_kind', 'unknown')
         _error_times.append(time.time())
-        await _deliver(msg, wait, tr('err_' + res['error_kind'] if ('err_' + res['error_kind']) in M else 'chat_err', lang))
-        await _alert_admin_provider(context, res['error_kind'], res.get('error', ''))
+        log.error("chat failed kind=%s %s", ek, (res or {}).get('error'))
+        txt = tr('err_' + ek if ('err_' + ek) in M else 'chat_err', lang)
+        if Admins.is_admin(uid):
+            txt += f"\n🔍 {ek}: {(res or {}).get('error', '')}"
+        await _deliver(msg, wait, txt)
+        await _alert_admin_provider(context, ek, (res or {}).get('error', ''))
     return CHAT_MODE
 
 
@@ -3104,9 +3158,9 @@ async def handle_recommendation(update, context):
         await _safe_reply(msg, tr('unknown', lang))
         return RECOMMENDATION_MODE
 
-    ok, reason, info = analysis_access(uid)
+    ok, reason, info = analysis_access(uid, 'rec')
     if not ok:
-        await deny_access(msg, lang, reason, info)
+        await deny_access(msg, lang, reason, info, 'rec')
         return MAIN_MENU
     if not rate_limiter.is_allowed(uid):
         await _safe_reply(msg, tr('rate_limited', lang))
@@ -3131,8 +3185,7 @@ async def handle_recommendation(update, context):
                 await msg.reply_media_group(media)
             except Exception as e:
                 log.warning("media group: %s", e)
-            await run_analysis(update, context, [p for _, p in pairs], symbol, [f for f, _ in pairs], st['trade_time'], wait_msg=wait)
-            SubscriptionSystem.increment_usage(uid, 'recommendation')
+            await run_analysis(update, context, [p for _, p in pairs], symbol, [f for f, _ in pairs], st['trade_time'], wait_msg=wait, kind='rec')
     finally:
         for _, p in pairs:
             safe_remove(p)
@@ -3311,10 +3364,10 @@ async def user_callback(update, context, data):
 
     if data.startswith("res_"):
         _, sid, res = data.split('_')
-        if SignalStore.set_result(int(sid), uid, res):
-            await q.answer({'win': '✅', 'loss': '❌', 'draw': '➖'}[res], show_alert=False)
-            sg = SignalStore.stats(uid)
-            await _safe_reply(q.message, f"🎯 ✅ {sg['win']} | ❌ {sg['loss']} | ➖ {sg['draw']} | {sg['winrate']}")
+        done = SignalStore.set_result(int(sid), uid, res)
+        sg = SignalStore.stats(uid)
+        icon = {'win': '✅', 'loss': '❌', 'draw': '➖'}[res]
+        await q.answer((f"{icon} " if done else "⛔ ") + f"✅{sg['win']} ❌{sg['loss']} ➖{sg['draw']} | {sg['winrate']}", show_alert=False)
         return True
 
     if data.startswith("models_"):
@@ -3376,7 +3429,7 @@ async def user_callback(update, context, data):
         if not rate_limiter.is_allowed(uid):
             await _safe_reply(q.message, tr('rate_limited', lang))
             return True
-        await run_analysis(update, context, paths, sig['symbol'], frames, sig['trade_time'])
+        await run_analysis(update, context, paths, sig['symbol'], frames, sig['trade_time'], kind=sig.get('kind') or 'analysis')
         return True
     return False
 
@@ -4675,7 +4728,6 @@ def build_application():
         },
         fallbacks=[CommandHandler("start", start), CommandHandler("cancel", cancel_command),
                    CommandHandler("stop", stop_command), CommandHandler("activate", activate_command), calc_cb],
-        allow_reentry=True,
     )
     application.add_handler(TypeHandler(Update, gate), group=-2)
     application.add_handler(MessageHandler((filters.TEXT | filters.PHOTO) & ~filters.COMMAND, admin_awaiting_router), group=-1)
