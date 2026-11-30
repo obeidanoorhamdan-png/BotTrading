@@ -75,7 +75,7 @@ def _req_env(*names):
 TOKEN = _req_env('TOKEN')
 API_KEY = _req_env('MISTRAL_KEY', 'API_KEY')
 API_URL = os.environ.get('MISTRAL_URL', "https://codex-relay.codes/v1/chat/completions")
-ANALYSIS_MODELS = [m.strip() for m in os.environ.get('ANALYSIS_MODELS', 'gemini-3.1-pro').split(',') if m.strip()]
+ANALYSIS_MODELS = [m.strip() for m in os.environ.get('ANALYSIS_MODELS', 'gpt-6-astra').split(',') if m.strip()]
 MODEL_CHAT = os.environ.get('MODEL_CHAT', 'gpt-6-luna')
 
 DB_NAME = os.environ.get('DB_NAME', "abood-gpt.db")
