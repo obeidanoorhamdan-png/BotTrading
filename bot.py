@@ -7,7 +7,8 @@ Obeida Trading Bot V9.0
 
 المتغيرات المطلوبة:  TOKEN , MISTRAL_KEY (أو API_KEY) , ADMIN_PASSWORD
 اختيارية:  ADMIN_ID, ADMIN_USERNAME, FLASK_SECRET_KEY, MISTRAL_URL, ANALYSIS_MODELS (مفصولة بفاصلة),
-           MODEL_CHAT, SCREENSHOT_API_KEY, BACKUP_PASSPHRASE, DATABASE_URL (للترحيل فقط), PORT
+           MODEL_CHAT, SCREENSHOT_API_KEY, BACKUP_PASSPHRASE, DATABASE_URL (للترحيل فقط), PORT,
+           REDIS_URL (ذاكرة مؤقتة دائمة), TWELVEDATA_KEY / MARKET_PROVIDER (بيانات السوق), MARKET_SYMBOL_OVERRIDES (JSON)
 فك تشفير نسخة احتياطية:  python obeida_bot.py --decrypt backup.zip.enc out.zip
 """
 import asyncio
@@ -57,7 +58,8 @@ logging.basicConfig(
 log = logging.getLogger("obeida")
 logging.getLogger("httpx").setLevel(logging.WARNING)
 
-VERSION = "9.0"
+VERSION = "9.1"
+PROMPT_VERSION = "v" + VERSION
 START_TIME = time.time()
 
 
@@ -176,6 +178,12 @@ SETTINGS_META = {
     'limit_pro_recs': ('int', '🥈 توصيات Pro/يوم', -1, 10000, 40),
     'limit_vip_recs': ('int', '🥇 توصيات VIP/يوم', -1, 10000, 200),
     'limit_free_chat': ('int', '💬 دردشات غير المشتركين/يوم (0=مغلق)', 0, 1000, 5),
+    'channel_approval': ('bool', '📝 اعتماد الأدمن قبل النشر بالقناة', 0, 1, 1),
+    'approval_ttl_min': ('int', '⏳ مهلة الاعتماد (دقيقة)', 1, 240, 15),
+    'channel_daily_report': ('bool', '📊 تقرير النتائج اليومي بالقناة', 0, 1, 1),
+    'channel_report_hour_utc': ('int', '🕗 ساعة تقرير القناة (UTC)', 0, 23, 20),
+    'no_trade_filter': ('int', '🚫 فلتر عدم التداول (0=إيقاف 1=تحذير 2=منع)', 0, 2, 2),
+    'dead_market_ratio_pct': ('int', '😴 حد «السوق الميت» % من التقلب المعتاد', 10, 100, 50),
     'price_hourly': ('int', '💵 سعر ساعة', 0, 100000, 1),
     'price_daily': ('int', '💵 سعر يوم', 0, 100000, 3),
     'price_weekly': ('int', '💵 سعر أسبوع', 0, 100000, 15),
@@ -284,6 +292,7 @@ M = {  # key: (ar, en)
     'sub_required': ("⚠️ التحليل للمشتركين فقط.\n\n🔑 فعّل اشتراكك: /activate", "⚠️ Analysis is for subscribers only.\n\n🔑 Activate: /activate"),
     'trial_over': ("🎁 انتهت تحليلاتك التجريبية المجانية.\n\n🔑 فعّل اشتراكاً للمتابعة: /activate", "🎁 Your free trial analyses are over.\n\n🔑 Activate a subscription: /activate"),
     'daily_limit': ("⛔ بلغت حدك اليومي ({limit} {what}) لباقة {plan}.\nيتجدد الحد غداً (UTC) أو ارفع باقتك.", "⛔ You reached your daily limit ({limit} {what}) for {plan}.\nIt resets tomorrow (UTC) or upgrade your plan."),
+    'feature_off': ("🚧 هذه الميزة غير متاحة لك حالياً.", "🚧 This feature is not available to you right now."),
     'analyzing_rec': ("📈 **جاري إعداد التوصية...**\n⏳ 10-30 ثانية", "📈 **Preparing the signal...**\n⏳ 10-30 seconds"),
     'chat_free_note': ("ℹ️ متبقي لك {n} رسالة مجانية اليوم. للمزيد: /activate", "ℹ️ {n} free message(s) left today. For more: /activate"),
     'blocked': ("🚫 حسابك محظور. تواصل مع الإدارة.", "🚫 Your account is blocked. Contact support."),
@@ -410,6 +419,110 @@ def utc_day():
 
 
 # ============================================
+# ذاكرة مؤقتة: Redis إن وُجد (REDIS_URL) وإلا ذاكرة العملية — ميزة 40
+# ============================================
+_MISS = object()
+
+
+class Cache:
+    """get/set/delete + عدّاد نوافذ زمنية. مع Redis تبقى القيم (والـ rate limit) بعد إعادة التشغيل."""
+    _mem = {}
+    _lock = threading.Lock()
+    _redis = None
+    _tried = False
+
+    @classmethod
+    def _client(cls):
+        if cls._tried:
+            return cls._redis
+        cls._tried = True
+        url = os.environ.get('REDIS_URL')
+        if url:
+            try:
+                import redis
+                r = redis.Redis.from_url(url, socket_timeout=1.5, socket_connect_timeout=1.5, decode_responses=True)
+                r.ping()
+                cls._redis = r
+                log.info("✅ Redis connected")
+            except Exception as e:
+                log.warning("Redis غير متاح (%s) — استخدام ذاكرة العملية", e)
+        return cls._redis
+
+    @classmethod
+    def backend(cls):
+        return 'redis' if cls._client() else 'memory'
+
+    @classmethod
+    def get(cls, key):
+        r = cls._client()
+        if r:
+            try:
+                v = r.get('ob:' + key)
+                return _MISS if v is None else json.loads(v)['v']
+            except Exception:
+                pass
+        with cls._lock:
+            item = cls._mem.get(key)
+            if item and item[1] > time.time():
+                return item[0]
+            cls._mem.pop(key, None)
+        return _MISS
+
+    @classmethod
+    def get_value(cls, key, default=None):
+        v = cls.get(key)
+        return default if v is _MISS else v
+
+    @classmethod
+    def set(cls, key, value, ttl=30):
+        r = cls._client()
+        if r:
+            try:
+                r.setex('ob:' + key, int(ttl), json.dumps({'v': value}))
+                return
+            except Exception:
+                pass
+        with cls._lock:
+            cls._mem[key] = (value, time.time() + ttl)
+
+    @classmethod
+    def delete(cls, key):
+        r = cls._client()
+        if r:
+            try:
+                r.delete('ob:' + key)
+            except Exception:
+                pass
+        with cls._lock:
+            cls._mem.pop(key, None)
+
+    @classmethod
+    def incr_window(cls, key, ttl=60):
+        r = cls._client()
+        if r:
+            try:
+                p = r.pipeline()
+                p.incr('ob:' + key)
+                p.expire('ob:' + key, int(ttl))
+                return int(p.execute()[0])
+            except Exception:
+                pass
+        with cls._lock:
+            val, exp = cls._mem.get(key, (0, 0))
+            if exp < time.time():
+                val, exp = 0, time.time() + ttl
+            cls._mem[key] = (val + 1, exp)
+            return val + 1
+
+    @classmethod
+    def cleanup(cls):
+        now = time.time()
+        with cls._lock:
+            for k in [k for k, (_v, e) in cls._mem.items() if e < now]:
+                cls._mem.pop(k, None)
+
+
+# ============================================
 # الإعدادات والقنوات
 # ============================================
 class SystemSettings:
@@ -426,16 +539,22 @@ class SystemSettings:
     @staticmethod
     def get(key, default=None):
         meta = SETTINGS_META.get(key)
+        hit = Cache.get(f"set:{key}")
+        if hit is not _MISS:
+            return hit
         try:
             with db_conn() as c:
                 row = c.execute("SELECT value FROM system_settings WHERE key = ?", (key,)).fetchone()
             if row is not None:
                 if meta and meta[0] == 'text':
-                    return row[0]
-                try:
-                    return int(row[0])
-                except ValueError:
-                    return row[0]
+                    val = row[0]
+                else:
+                    try:
+                        val = int(row[0])
+                    except ValueError:
+                        val = row[0]
+                Cache.set(f"set:{key}", val, 15)
+                return val
         except Exception:
             pass
         return default if default is not None else DEFAULT_SETTINGS.get(key)
@@ -446,6 +565,7 @@ class SystemSettings:
             c.execute('''INSERT OR REPLACE INTO system_settings (key, value, updated_by, updated_at)
                          VALUES (?, ?, ?, CURRENT_TIMESTAMP)''', (key, str(value), updated_by))
             c.commit()
+        Cache.delete(f"set:{key}")
         log_change("settings_update", updated_by or 0, f"{key}={value}")
 
 
@@ -479,7 +599,7 @@ class ChannelSettings:
 # ============================================
 # الأدمن المتعددون + سجل العمليات
 # ============================================
-ALL_PERMS = {'stats': 'الإحصائيات', 'users': 'المستخدمين', 'codes': 'الأكواد', 'broadcast': 'الإذاعة',
+ALL_PERMS = {'approve': 'اعتماد النشر', 'stats': 'الإحصائيات', 'users': 'المستخدمين', 'codes': 'الأكواد', 'broadcast': 'الإذاعة',
              'settings': 'الإعدادات والقنوات', 'tickets': 'التذاكر', 'system': 'النظام'}
 
 
@@ -957,6 +1077,9 @@ class SignalStore:
             c.execute("CREATE INDEX IF NOT EXISTS idx_signals_user ON signals(user_id, id)")
             c.commit()
         ensure_column(DB_NAME, 'signals', 'kind', "TEXT DEFAULT 'analysis'")
+        for col, ddl in (('posted', 'INTEGER DEFAULT 0'), ('posted_at', 'TEXT'), ('auto_result', 'TEXT'),
+                         ('prompt_ver', 'TEXT'), ('session_key', 'TEXT'), ('mode', 'TEXT')):
+            ensure_column(DB_NAME, 'signals', col, ddl)
 
     @staticmethod
     def add(uid, symbol, frames, trade_time, p, agreement, models, text, plan, lang, kind='analysis'):
@@ -1020,6 +1143,36 @@ class SignalStore:
         with db_conn() as c:
             cur = c.execute("SELECT id, user_id, symbol, candle, trade_time, decision, confidence, entry, sl, tp1, tp2, tp3, agreement, plan, result, created_at FROM signals ORDER BY id")
             return [d[0] for d in cur.description], cur.fetchall()
+
+    @staticmethod
+    def tag(sid, **cols):
+        allowed = {k: v for k, v in cols.items() if k in ('prompt_ver', 'session_key', 'mode')}
+        if not allowed:
+            return
+        with db_conn() as c:
+            c.execute(f"UPDATE signals SET {', '.join(k + ' = ?' for k in allowed)} WHERE id = ?", (*allowed.values(), sid))
+            c.commit()
+
+    @staticmethod
+    def mark_posted(sid):
+        with db_conn() as c:
+            c.execute("UPDATE signals SET posted = 1, posted_at = ? WHERE id = ?", (now_iso(), sid))
+            c.commit()
+
+    @staticmethod
+    def pending_eval():
+        with db_conn() as c:
+            return c.execute("""SELECT id, symbol, decision, entry, sl, tp1, tp2, tp3, created_at FROM signals
+                                WHERE posted = 1 AND auto_result IS NULL AND created_at >= datetime('now', '-3 days')""").fetchall()
+
+    @staticmethod
+    def set_auto_result(sid, res):
+        if res not in ('win', 'loss', 'expired'):
+            return False
+        with db_conn() as c:
+            c.execute("UPDATE signals SET auto_result = ? WHERE id = ?", (res, sid))
+            c.commit()
+        return True
 
 
 # ============================================
@@ -1296,7 +1449,7 @@ def save_user_setting(uid, col, val):
         c.execute(f"UPDATE users SET {col} = ? WHERE user_id = ?", (val, uid))
         c.commit()
     if col == 'lang':
-        _lang_cache.pop(uid, None)
+        Cache.delete(f"lang:{uid}")
 
 
 def get_user_setting(uid):
@@ -1314,16 +1467,12 @@ def get_user_setting(uid):
     return d
 
 
-_lang_cache = {}
-
-
 def get_lang(uid):
-    hit = _lang_cache.get(uid)
-    if hit and time.time() - hit[1] < 60:
-        return hit[0]
-    lang = get_user_setting(uid)['lang']
-    lang = 'en' if lang == 'en' else 'ar'
-    _lang_cache[uid] = (lang, time.time())
+    hit = Cache.get(f"lang:{uid}")
+    if hit is not _MISS:
+        return hit
+    lang = 'en' if get_user_setting(uid)['lang'] == 'en' else 'ar'
+    Cache.set(f"lang:{uid}", lang, 60)
     return lang
 
 
@@ -1410,29 +1559,16 @@ def chat_access(uid):
 # Rate limiting + حماية محاولات التفعيل
 # ============================================
 class RateLimiter:
-    def __init__(self):
-        self.calls = {}
-        self.lock = threading.Lock()
+    """نافذة دقيقة ثابتة عبر Cache (تبقى بعد إعادة التشغيل مع Redis)"""
 
     def is_allowed(self, uid, limit=None):
         if Admins.is_owner(uid):
             return True
         limit = limit or SystemSettings.get('rate_limit_per_minute', 30)
-        now = time.time()
-        with self.lock:
-            calls = [t for t in self.calls.get(uid, []) if now - t < 60]
-            if len(calls) >= limit:
-                self.calls[uid] = calls
-                return False
-            calls.append(now)
-            self.calls[uid] = calls
-            return True
+        return Cache.incr_window(f"rl:{uid}:{int(time.time() // 60)}", 70) <= limit
 
     def cleanup(self):
-        now = time.time()
-        with self.lock:
-            for k in [k for k, v in self.calls.items() if not v or now - v[-1] > 120]:
-                self.calls.pop(k, None)
+        Cache.cleanup()
 
 
 rate_limiter = RateLimiter()
@@ -1440,28 +1576,335 @@ rate_limiter = RateLimiter()
 
 class ActivationGuard:
     """5 محاولات خاطئة خلال 10 دقائق ⇒ قفل 10 دقائق (يمنع تخمين الأكواد)"""
-    fails = {}
-    lock = threading.Lock()
+
+    @staticmethod
+    def _recent(uid):
+        now = time.time()
+        return [t for t in Cache.get_value(f"actfail:{uid}", []) if now - t < 600]
 
     @classmethod
     def locked_minutes(cls, uid):
-        now = time.time()
-        with cls.lock:
-            recent = [t for t in cls.fails.get(uid, []) if now - t < 600]
-            cls.fails[uid] = recent
-            if len(recent) >= 5:
-                return max(1, int((600 - (now - recent[0])) / 60) + 1)
+        recent = cls._recent(uid)
+        if len(recent) >= 5:
+            return max(1, int((600 - (time.time() - recent[0])) / 60) + 1)
         return 0
 
     @classmethod
     def record_fail(cls, uid):
-        with cls.lock:
-            cls.fails.setdefault(uid, []).append(time.time())
+        Cache.set(f"actfail:{uid}", cls._recent(uid) + [time.time()], 600)
 
     @classmethod
     def reset(cls, uid):
-        with cls.lock:
-            cls.fails.pop(uid, None)
+        Cache.delete(f"actfail:{uid}")
+
+
+# ============================================
+# أعلام الميزات (Feature Flags) — ميزة 56
+# ============================================
+ALL_PLAN_KEYS = ['basic', 'pro', 'vip', 'trial']
+FLAG_DEFS = {  # key: (label, default plans)
+    'chat': ('💬 الدردشة', 'all'),
+    'calc': ('🧮 حاسبة الحجم', 'all'),
+    'redeem': ('🎁 استبدال النقاط', 'all'),
+    'leaderboard': ('🏆 المتصدرون', 'all'),
+    'draw_levels': ('🖼 رسم المستويات', 'pro,vip'),
+    'multi_timeframe': ('📚 تعدد الفريمات بالتوصية', 'all'),
+    'models_detail': ('🔍 تفاصيل النماذج', 'all'),
+    'news_alerts': ('📰 تحذيرات الأخبار', 'all'),
+    'market_data': ('📡 بيانات السوق الفعلية', 'all'),
+    'no_trade_filter': ('🚫 فلتر عدم التداول', 'all'),
+}
+
+
+class Flags:
+    @staticmethod
+    def init_db():
+        with db_conn() as c:
+            c.execute('''CREATE TABLE IF NOT EXISTS feature_flags (
+                key TEXT PRIMARY KEY, enabled INTEGER DEFAULT 1, plans TEXT DEFAULT 'all', rollout INTEGER DEFAULT 100)''')
+            c.execute('''CREATE TABLE IF NOT EXISTS feature_flag_users (
+                key TEXT, user_id INTEGER, state TEXT, PRIMARY KEY (key, user_id))''')
+            for k, (_label, plans) in FLAG_DEFS.items():
+                c.execute("INSERT OR IGNORE INTO feature_flags (key, enabled, plans, rollout) VALUES (?, 1, ?, 100)", (k, plans))
+            c.commit()
+
+    @staticmethod
+    def get(key):
+        hit = Cache.get(f"flag:{key}")
+        if hit is not _MISS:
+            return hit
+        with db_conn() as c:
+            row = c.execute("SELECT enabled, plans, rollout FROM feature_flags WHERE key = ?", (key,)).fetchone()
+        val = {'enabled': bool(row[0]), 'plans': row[1] or '', 'rollout': row[2]} if row else None
+        Cache.set(f"flag:{key}", val, 15)
+        return val
+
+    @staticmethod
+    def override(key, uid):
+        hit = Cache.get(f"flagu:{key}:{uid}")
+        if hit is not _MISS:
+            return hit
+        with db_conn() as c:
+            row = c.execute("SELECT state FROM feature_flag_users WHERE key = ? AND user_id = ?", (key, uid)).fetchone()
+        val = row[0] if row else None
+        Cache.set(f"flagu:{key}:{uid}", val, 15)
+        return val
+
+    @staticmethod
+    def is_on(key, uid, plan=None):
+        """الأدمن دائماً ✅ — ثم استثناء المستخدم — ثم التفعيل العام — ثم الباقات — ثم نسبة الطرح"""
+        if Admins.is_admin(uid):
+            return True
+        ov = Flags.override(key, uid)
+        if ov == 'allow':
+            return True
+        if ov == 'deny':
+            return False
+        f = Flags.get(key)
+        if f is None:
+            return True
+        if not f['enabled']:
+            return False
+        if f['plans'] != 'all':
+            plan = plan or get_plan(uid) or 'none'
+            if plan not in f['plans'].split(','):
+                return False
+        r = f['rollout']
+        if r < 100 and int(hashlib.sha256(f"{key}:{uid}".encode()).hexdigest(), 16) % 100 >= r:
+            return False
+        return True
+
+    @staticmethod
+    def set(key, enabled=None, plans=None, rollout=None):
+        if key not in FLAG_DEFS:
+            return False
+        with db_conn() as c:
+            if enabled is not None:
+                c.execute("UPDATE feature_flags SET enabled = ? WHERE key = ?", (1 if enabled else 0, key))
+            if plans is not None:
+                c.execute("UPDATE feature_flags SET plans = ? WHERE key = ?", (plans, key))
+            if rollout is not None:
+                c.execute("UPDATE feature_flags SET rollout = ? WHERE key = ?", (max(0, min(100, int(rollout))), key))
+            c.commit()
+        Cache.delete(f"flag:{key}")
+        return True
+
+    @staticmethod
+    def set_user(key, uid, state):
+        if key not in FLAG_DEFS or state not in ('allow', 'deny', 'clear'):
+            return False
+        with db_conn() as c:
+            if state == 'clear':
+                c.execute("DELETE FROM feature_flag_users WHERE key = ? AND user_id = ?", (key, uid))
+            else:
+                c.execute("INSERT OR REPLACE INTO feature_flag_users (key, user_id, state) VALUES (?, ?, ?)", (key, uid, state))
+            c.commit()
+        Cache.delete(f"flagu:{key}:{uid}")
+        return True
+
+    @staticmethod
+    def list():
+        with db_conn() as c:
+            rows = c.execute("SELECT key, enabled, plans, rollout FROM feature_flags").fetchall()
+            ov = dict(c.execute("SELECT key, COUNT(*) FROM feature_flag_users GROUP BY key").fetchall())
+        return [{'key': k, 'label': FLAG_DEFS.get(k, (k,))[0], 'enabled': bool(e), 'plans': p, 'rollout': r, 'overrides': ov.get(k, 0)}
+                for k, e, p, r in rows if k in FLAG_DEFS]
+
+    @staticmethod
+    def plans_set(plans):
+        return set(ALL_PLAN_KEYS) if plans == 'all' else {p for p in plans.split(',') if p}
+
+    @staticmethod
+    def toggle_plan(key, plan):
+        f = Flags.get(key)
+        if not f or plan not in ALL_PLAN_KEYS:
+            return False
+        cur = Flags.plans_set(f['plans'])
+        cur ^= {plan}
+        Flags.set(key, plans='all' if cur == set(ALL_PLAN_KEYS) else ','.join(p for p in ALL_PLAN_KEYS if p in cur))
+        return True
+
+
+# ============================================
+# اعتماد النشر بالقناة — ميزة 50
+# ============================================
+class PendingPosts:
+    @staticmethod
+    def init_db():
+        with db_conn() as c:
+            c.execute('''CREATE TABLE IF NOT EXISTS pending_posts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, signal_id INTEGER, text TEXT, status TEXT DEFAULT 'pending',
+                created_at TEXT, decided_by INTEGER, decided_at TEXT)''')
+            c.commit()
+
+    @staticmethod
+    def create(signal_id, text):
+        with db_conn() as c:
+            cur = c.execute("INSERT INTO pending_posts (signal_id, text, created_at) VALUES (?, ?, ?)", (signal_id, text, now_iso()))
+            c.commit()
+            return cur.lastrowid
+
+    @staticmethod
+    def get(pid):
+        with db_conn() as c:
+            c.row_factory = sqlite3.Row
+            row = c.execute("SELECT * FROM pending_posts WHERE id = ?", (pid,)).fetchone()
+        return dict(row) if row else None
+
+    @staticmethod
+    def decide(pid, admin_id, status):
+        """بتّ ذرّي: الأول يفوز. الاعتماد يتطلب ألا تنتهي مهلته (approval_ttl_min)."""
+        cutoff = (datetime.now() - timedelta(minutes=SystemSettings.get('approval_ttl_min', 15))).isoformat()
+        q = "UPDATE pending_posts SET status = ?, decided_by = ?, decided_at = ? WHERE id = ? AND status = 'pending'"
+        args = [status, admin_id, now_iso(), pid]
+        if status == 'approved':
+            q += " AND created_at >= ?"
+            args.append(cutoff)
+        with db_conn() as c:
+            cur = c.execute(q, args)
+            c.commit()
+            return cur.rowcount > 0
+
+    @staticmethod
+    def expire_old():
+        cutoff = (datetime.now() - timedelta(minutes=SystemSettings.get('approval_ttl_min', 15))).isoformat()
+        with db_conn() as c:
+            cur = c.execute("UPDATE pending_posts SET status = 'expired', decided_at = ? WHERE status = 'pending' AND created_at < ?", (now_iso(), cutoff))
+            c.commit()
+            return cur.rowcount
+
+    @staticmethod
+    def list_pending():
+        with db_conn() as c:
+            return c.execute("SELECT id, signal_id, text, created_at FROM pending_posts WHERE status = 'pending' ORDER BY id DESC LIMIT 20").fetchall()
+
+
+# ============================================
+# قوالب الإذاعة + الإذاعة المجدولة — ميزة 55
+# ============================================
+DEFAULT_BC_TEMPLATES = {
+    'renew': ("🔁 تجديد", "⏰ **تذكير بالتجديد**\n\nاشتراكك قد ينتهي قريباً. جدّد الآن عبر /activate لتستمر بالحصول على التحليلات دون انقطاع."),
+    'offer': ("🔥 عرض", "🔥 **عرض خاص!**\n\nخصم لفترة محدودة على الاشتراكات. تواصل مع الدعم للاستفادة."),
+    'maint': ("🛠 صيانة", "🛠 **إشعار صيانة**\n\nسيتم إجراء صيانة قصيرة للبوت. نعتذر عن أي إزعاج."),
+}
+
+
+def parse_when(text, tzname='UTC', now_utc=None):
+    """
+    يحوّل نص الوقت إلى UTC (datetime بدون tzinfo) أو None.
+    الصيغ: +30m / +2h / +1d  —  HH:MM (اليوم أو غداً إن فات)  —  YYYY-MM-DD HH:MM  (بتوقيت المستخدم)
+    """
+    text = (text or '').strip()
+    now_utc = now_utc or datetime.now(timezone.utc).replace(tzinfo=None)
+    try:
+        tz = pytz.timezone(tzname)
+    except Exception:
+        tz = pytz.UTC
+
+    def localize(naive):
+        return tz.localize(naive) if hasattr(tz, 'localize') else naive.replace(tzinfo=tz)
+
+    m = re.fullmatch(r'\+\s*(\d+)\s*([mhd])', text.lower())
+    if m:
+        n, u = int(m.group(1)), m.group(2)
+        delta = timedelta(minutes=n) if u == 'm' else timedelta(hours=n) if u == 'h' else timedelta(days=n)
+        return now_utc + delta
+    try:
+        m = re.fullmatch(r'(\d{1,2}):(\d{2})', text)
+        if m:
+            local_now = now_utc.replace(tzinfo=timezone.utc).astimezone(tz)
+            naive = local_now.replace(hour=int(m.group(1)), minute=int(m.group(2)), second=0, microsecond=0, tzinfo=None)
+            cand = localize(naive)
+            if cand <= local_now:
+                cand = localize(naive + timedelta(days=1))
+        else:
+            cand = localize(datetime.strptime(text, '%Y-%m-%d %H:%M'))
+        return cand.astimezone(timezone.utc).replace(tzinfo=None)
+    except (ValueError, TypeError):
+        return None
+
+
+class Broadcasts:
+    @staticmethod
+    def init_db():
+        with db_conn() as c:
+            c.execute('''CREATE TABLE IF NOT EXISTS bc_templates (
+                key TEXT PRIMARY KEY, title TEXT, body TEXT, updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)''')
+            c.execute('''CREATE TABLE IF NOT EXISTS scheduled_broadcasts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, run_at TEXT NOT NULL, audience TEXT, text TEXT, photo TEXT,
+                buttons TEXT, created_by INTEGER, status TEXT DEFAULT 'pending', result TEXT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)''')
+            for k, (t, body) in DEFAULT_BC_TEMPLATES.items():
+                c.execute("INSERT OR IGNORE INTO bc_templates (key, title, body) VALUES (?, ?, ?)", (k, t, body))
+            c.commit()
+
+    @staticmethod
+    def templates():
+        with db_conn() as c:
+            return c.execute("SELECT key, title, body FROM bc_templates ORDER BY rowid").fetchall()
+
+    @staticmethod
+    def get_template(key):
+        with db_conn() as c:
+            return c.execute("SELECT key, title, body FROM bc_templates WHERE key = ?", (key,)).fetchone()
+
+    @staticmethod
+    def save_template(key, title, body):
+        if not re.fullmatch(r'[a-z0-9_]{1,20}', key or '') or not body:
+            return False
+        with db_conn() as c:
+            c.execute("INSERT INTO bc_templates (key, title, body) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET "
+                      "title = COALESCE(NULLIF(excluded.title, ''), title), body = excluded.body, updated_at = CURRENT_TIMESTAMP",
+                      (key, title or '', body))
+            c.execute("UPDATE bc_templates SET title = key WHERE key = ? AND (title IS NULL OR title = '')", (key,))
+            c.commit()
+        return True
+
+    @staticmethod
+    def delete_template(key):
+        with db_conn() as c:
+            cur = c.execute("DELETE FROM bc_templates WHERE key = ?", (key,))
+            c.commit()
+            return cur.rowcount > 0
+
+    @staticmethod
+    def schedule(run_at_utc, audience, text, photo, buttons, by):
+        with db_conn() as c:
+            cur = c.execute("INSERT INTO scheduled_broadcasts (run_at, audience, text, photo, buttons, created_by) VALUES (?,?,?,?,?,?)",
+                            (run_at_utc.isoformat(), audience, text, photo, json.dumps(buttons or []), by))
+            c.commit()
+            return cur.lastrowid
+
+    @staticmethod
+    def list_pending():
+        with db_conn() as c:
+            return c.execute("SELECT id, run_at, audience, text, photo, buttons, created_by FROM scheduled_broadcasts WHERE status = 'pending' ORDER BY run_at").fetchall()
+
+    @staticmethod
+    def cancel(bid):
+        with db_conn() as c:
+            cur = c.execute("UPDATE scheduled_broadcasts SET status = 'cancelled' WHERE id = ? AND status = 'pending'", (bid,))
+            c.commit()
+            return cur.rowcount > 0
+
+    @staticmethod
+    def claim_due(now_utc=None):
+        """يرجع الإذاعات المستحقة بعد حجزها ذرّياً (لا تُرسل مرتين)"""
+        now = (now_utc or datetime.now(timezone.utc).replace(tzinfo=None)).isoformat()
+        out = []
+        with db_conn() as c:
+            for row in c.execute("SELECT id, audience, text, photo, buttons, created_by FROM scheduled_broadcasts WHERE status = 'pending' AND run_at <= ?", (now,)).fetchall():
+                cur = c.execute("UPDATE scheduled_broadcasts SET status = 'running' WHERE id = ? AND status = 'pending'", (row[0],))
+                if cur.rowcount:
+                    out.append(row)
+            c.commit()
+        return out
+
+    @staticmethod
+    def finish(bid, result):
+        with db_conn() as c:
+            c.execute("UPDATE scheduled_broadcasts SET status = 'sent', result = ? WHERE id = ?", (result, bid))
+            c.commit()
 
 
 # ============================================
@@ -1550,12 +1993,12 @@ async def _send(bot, chat_id, text, **kw):
         return await bot.send_message(chat_id=chat_id, text=strip_md(text), **kw)
 
 
-async def notify_admins(bot, text, perm=None):
+async def notify_admins(bot, text, perm=None, **kw):
     for aid in Admins.all_ids():
         if perm and not Admins.has_perm(aid, perm):
             continue
         try:
-            await _send(bot, aid, text)
+            await _send(bot, aid, text, **kw)
         except Exception:
             pass
 
@@ -1660,9 +2103,9 @@ def get_market_session(uid=None, lang='ar'):
         i = 1 if lang == 'en' else 0
         tz = pytz.timezone(get_user_timezone(uid) if uid else 'Asia/Gaza')
         return {'session': SESSION_NAMES[s][i], 'volatility': VOL_NAMES[v][i], 'utc_time': utc.strftime('%H:%M UTC'),
-                'local_time': datetime.now(tz).strftime('%H:%M'), 'utc_hour': h}
+                'local_time': datetime.now(tz).strftime('%H:%M'), 'utc_hour': h, 'key': s}
     except Exception:
-        return {'session': 'عالمية', 'volatility': 'متوسطة', 'utc_time': '--:--', 'local_time': '--:--', 'utc_hour': 12}
+        return {'session': 'عالمية', 'volatility': 'متوسطة', 'utc_time': '--:--', 'local_time': '--:--', 'utc_hour': 12, 'key': 'global'}
 
 
 def session_warnings(lang='ar', now=None, symbol=''):
@@ -1875,7 +2318,7 @@ def _example(kind, lang):
             f"{l['timing']}\n• **{l['duration']}:** {'10-15 دقيقة' if ar else '10-15 min'}")
 
 
-def build_prompt(symbol, frames, trade_time, session, lang, mode, n_images, tz='UTC', kind='analysis'):
+def build_prompt(symbol, frames, trade_time, session, lang, mode, n_images, tz='UTC', kind='analysis', market=None):
     l = L[lang]
     dur = DURATION_LABELS.get(trade_time, (trade_time, trade_time))[1 if lang == 'en' else 0]
     multi = ''
@@ -1891,10 +2334,11 @@ def build_prompt(symbol, frames, trade_time, session, lang, mode, n_images, tz='
     if kind == 'analysis' and symbol == 'CHART':
         seen = f"\n- أضف بعد سطر «{l['protocol']}» سطراً **{l['asset_seen']}:** باسم الأصل والفريم كما يظهران في الصورة."
     what = ("توصية تنفيذية مختصرة جاهزة للدخول" if kind == 'rec' else "تحليل فني منظم للشارت")
+    market_line = market_prompt_line(market)
     return f"""أنت محلل أسواق محترف (SMC / Wyckoff / Price Action). المطلوب: {what}.
 
 📋 **بيانات الجلسة:** الأصل: {symbol} | الفريم/الفريمات: {', '.join(frames)} | نوع الصفقة: {dur}
-الجلسة: {session['session']} ({session['utc_time']}) — التقلب: {session['volatility']} | منطقة المستخدم: {tz}{multi}{caution}{lang_rule}
+الجلسة: {session['session']} ({session['utc_time']}) — التقلب: {session['volatility']} | منطقة المستخدم: {tz}{market_line}{multi}{caution}{lang_rule}
 
 🧭 **قواعد القرار (إلزامية):**
 1) إذا كانت الصورة صالحة فيجب أن تعطي **اتجاهاً (شراء أو بيع) مع أرقام كاملة**: دخول ووقف وTP1 وTP2 وTP3 وثقة رقمية. الميل المرجّح أفضل من الحياد.
@@ -1982,8 +2426,10 @@ async def _call_model(model, prompt, images_b64, max_tokens=4000):
         {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b}"}} for b in images_b64]
     body = {"model": model, "messages": [{"role": "user", "content": content}], "max_tokens": max_tokens,
             "temperature": 0.1, "top_p": 0.9}
+    t0 = time.time()
     res = await _chat_call(body, timeout=120)
     res['model'] = model
+    res['latency_ms'] = int((time.time() - t0) * 1000)
     return res
 
 
@@ -2040,7 +2486,7 @@ def parse_signal(text):
         if m:
             conf = max(0, min(100, int(m.group(0))))
     p = {'decision': decision, 'decision_raw': dec_raw, 'confidence': conf,
-         'entry': to_float(_field(clean, 'entry')), 'sl': to_float(_field(clean, 'sl')),
+         'price': to_float(_field(clean, 'price')), 'entry': to_float(_field(clean, 'entry')), 'sl': to_float(_field(clean, 'sl')),
          'tp1': to_float(_field(clean, 'tp1')), 'tp2': to_float(_field(clean, 'tp2')), 'tp3': to_float(_field(clean, 'tp3'))}
     p['levels_valid'] = levels_valid(decision, p['entry'], p['sl'], [p['tp1'], p['tp2'], p['tp3']])
     return p
@@ -2338,6 +2784,461 @@ def migrate_to_postgres(dsn):
 
 
 # ============================================
+# بيانات السوق الفعلية (ميزة 3): Yahoo (بدون مفتاح) أو Twelve Data (TWELVEDATA_KEY)
+# ============================================
+ASSET_MAP = {  # اسم الأصل: (Yahoo, TwelveData) — يمكن تعديله عبر MARKET_SYMBOL_OVERRIDES (JSON)
+    "S&P 500 (OTC)": ("^GSPC", "SPX"), "Dow Jones (OTC)": ("^DJI", "DJI"), "Nasdaq 100 (OTC)": ("^NDX", "NDX"),
+    "DAX 40 (OTC)": ("^GDAXI", "DAX"), "CAC 40 (OTC)": ("^FCHI", "CAC"), "FTSE 100 (OTC)": ("^FTSE", "FTSE"),
+    "Gold (OTC)": ("GC=F", "XAU/USD"), "Silver (OTC)": ("SI=F", "XAG/USD"), "UKOIL (OTC)": ("BZ=F", "XBR/USD"),
+    "USOIL (OTC)": ("CL=F", "WTI/USD"), "Natural Gas (OTC)": ("NG=F", "NG/USD"),
+    "Apple (OTC)": ("AAPL", "AAPL"), "Amazon (OTC)": ("AMZN", "AMZN"), "Google (OTC)": ("GOOGL", "GOOGL"),
+    "Facebook (OTC)": ("META", "META"), "Microsoft (OTC)": ("MSFT", "MSFT"), "Tesla (OTC)": ("TSLA", "TSLA"),
+    "Netflix (OTC)": ("NFLX", "NFLX"), "Intel (OTC)": ("INTC", "INTC"),
+}
+try:
+    for _k, _v in json.loads(os.environ.get('MARKET_SYMBOL_OVERRIDES', '{}')).items():
+        ASSET_MAP[_k] = (_v.get('yahoo'), _v.get('twelve'))
+except Exception:
+    log.warning("MARKET_SYMBOL_OVERRIDES غير صالح")
+FX_CCY = KNOWN_CCY | {'TRY', 'MXN', 'ZAR', 'SGD', 'HKD', 'NOK', 'SEK', 'PLN'}
+CRYPTO_CCY = {'BTC', 'ETH', 'SOL', 'XRP', 'BNB', 'ADA', 'DOGE', 'LTC'}
+# frame: (yahoo interval, yahoo range, aggregate)   /   (twelve interval, aggregate)
+YAHOO_INTERVAL = {'S5': ('1m', '1d', 1), 'S10': ('1m', '1d', 1), 'S15': ('1m', '1d', 1), 'S30': ('1m', '1d', 1),
+                  'M1': ('1m', '1d', 1), 'M2': ('2m', '1d', 1), 'M3': ('1m', '1d', 3), 'M5': ('5m', '5d', 1),
+                  'M10': ('5m', '5d', 2), 'M15': ('15m', '5d', 1), 'M30': ('30m', '5d', 1), 'H1': ('60m', '1mo', 1),
+                  'H4': ('60m', '1mo', 4), 'D1': ('1d', '6mo', 1), 'W1': ('1wk', '2y', 1)}
+TWELVE_INTERVAL = {'S5': ('1min', 1), 'S10': ('1min', 1), 'S15': ('1min', 1), 'S30': ('1min', 1), 'M1': ('1min', 1),
+                   'M2': ('1min', 2), 'M3': ('1min', 3), 'M5': ('5min', 1), 'M10': ('5min', 2), 'M15': ('15min', 1),
+                   'M30': ('30min', 1), 'H1': ('1h', 1), 'H4': ('4h', 1), 'D1': ('1day', 1), 'W1': ('1week', 1)}
+
+
+def resolve_market_symbol(symbol):
+    """{'yahoo':..,'twelve':..} أو None (CHART/غير معروف)"""
+    s = (symbol or '').strip()
+    if s in ASSET_MAP:
+        y, t = ASSET_MAP[s]
+        return {'yahoo': y, 'twelve': t}
+    base = re.sub(r'\s*\(.*?\)', '', s).upper().replace(' ', '')
+    m = re.fullmatch(r'([A-Z]{3})/?(USDT|USD|[A-Z]{3})', base)
+    if m:
+        a, b = m.group(1), m.group(2)
+        if a in CRYPTO_CCY:
+            return {'yahoo': f"{a}-USD", 'twelve': f"{a}/USD"}
+        if a in FX_CCY and b in FX_CCY:
+            return {'yahoo': f"{a}{b}=X", 'twelve': f"{a}/{b}"}
+    return None
+
+
+def aggregate_candles(candles, n):
+    if n <= 1 or not candles:
+        return candles
+    cut = len(candles) % n
+    cs = candles[cut:]
+    out = []
+    for i in range(0, len(cs), n):
+        g = cs[i:i + n]
+        out.append({'t': g[0]['t'], 'o': g[0]['o'], 'h': max(x['h'] for x in g), 'l': min(x['l'] for x in g), 'c': g[-1]['c']})
+    return out
+
+
+def parse_yahoo(data):
+    try:
+        res = data['chart']['result'][0]
+        ts, q = res['timestamp'], res['indicators']['quote'][0]
+    except (KeyError, TypeError, IndexError):
+        return []
+    out = []
+    for i, t in enumerate(ts):
+        try:
+            o, h, l, c = q['open'][i], q['high'][i], q['low'][i], q['close'][i]
+        except (IndexError, KeyError):
+            continue
+        if None in (o, h, l, c):
+            continue
+        out.append({'t': int(t), 'o': float(o), 'h': float(h), 'l': float(l), 'c': float(c)})
+    return out
+
+
+def parse_twelve(data):
+    out = []
+    for v in reversed((data or {}).get('values') or []):
+        try:
+            t = datetime.fromisoformat(v['datetime']).replace(tzinfo=timezone.utc).timestamp()
+            out.append({'t': int(t), 'o': float(v['open']), 'h': float(v['high']), 'l': float(v['low']), 'c': float(v['close'])})
+        except (KeyError, ValueError, TypeError):
+            continue
+    return out
+
+
+def _fetch_yahoo(ysym, frame):
+    from urllib.parse import quote
+    itv, rng, agg = YAHOO_INTERVAL.get(frame, ('1m', '1d', 1))
+    r = requests.get(f"https://query1.finance.yahoo.com/v8/finance/chart/{quote(ysym, safe='')}",
+                     params={'interval': itv, 'range': rng}, headers={'User-Agent': 'Mozilla/5.0'}, timeout=8)
+    return aggregate_candles(parse_yahoo(r.json()), agg) if r.status_code == 200 else None
+
+
+def _fetch_twelve(tsym, frame, key):
+    itv, agg = TWELVE_INTERVAL.get(frame, ('1min', 1))
+    r = requests.get("https://api.twelvedata.com/time_series", params={'symbol': tsym, 'interval': itv, 'outputsize': 500 if agg == 1 else 500, 'apikey': key}, timeout=8)
+    return aggregate_candles(parse_twelve(r.json()), agg) if r.status_code == 200 else None
+
+
+def fetch_candles(symbol, frame='M1', limit=150):
+    """شموع حقيقية مرتبة من الأقدم للأحدث، أو None. مخزّنة 20 ثانية."""
+    ms = resolve_market_symbol(symbol)
+    if not ms:
+        return None
+    ck = f"cnd:{symbol}:{frame}"
+    hit = Cache.get(ck)
+    if hit is not _MISS:
+        return hit[-limit:] if hit else None
+    provider, key = os.environ.get('MARKET_PROVIDER', 'auto'), os.environ.get('TWELVEDATA_KEY')
+    order = ['twelve', 'yahoo'] if (provider == 'twelve' or (provider == 'auto' and key)) else ['yahoo']
+    candles = None
+    for p in order:
+        try:
+            if p == 'twelve' and key and ms.get('twelve'):
+                candles = _fetch_twelve(ms['twelve'], frame, key)
+            elif p == 'yahoo' and ms.get('yahoo'):
+                candles = _fetch_yahoo(ms['yahoo'], frame)
+        except Exception as e:
+            log.info("market data %s: %s", p, e)
+        if candles:
+            break
+    Cache.set(ck, candles or [], 20)
+    return candles[-limit:] if candles else None
+
+
+def _tr_list(c):
+    out = []
+    for i in range(1, len(c)):
+        pc = c[i - 1]['c']
+        out.append(max(c[i]['h'] - c[i]['l'], abs(c[i]['h'] - pc), abs(c[i]['l'] - pc)))
+    return out
+
+
+def atr(candles, n=14):
+    tr_ = _tr_list(candles)
+    return sum(tr_[-n:]) / len(tr_[-n:]) if tr_ else None
+
+
+def market_context(candles):
+    """حقائق محسوبة بالكود من البيانات الحقيقية (لا يخمّنها النموذج)"""
+    if not candles or len(candles) < 20:
+        return None
+    last = candles[-1]['c']
+    a = atr(candles, 14)
+    tr_ = _tr_list(candles)
+    long_atr = sum(tr_[-60:]) / len(tr_[-60:]) if tr_ else None
+    return {'last': last, 'atr': a, 'atr_pct': (a / last * 100) if a and last else None,
+            'atr_ratio': (a / long_atr) if a and long_atr else None,
+            'hi': max(x['h'] for x in candles[-50:]), 'lo': min(x['l'] for x in candles[-50:]), 'asof': candles[-1]['t']}
+
+
+def price_check(read_price, ctx):
+    """يقارن السعر المقروء من الصورة بآخر سعر فعلي. ok=False ⇒ أصل/مقياس مختلف أو صورة قديمة."""
+    if read_price is None or not ctx:
+        return None
+    dev = abs(read_price - ctx['last'])
+    tol = max(ctx['last'] * 0.0035, 3 * (ctx['atr'] or 0))
+    return {'ok': dev <= tol, 'dev': dev, 'dev_pct': dev / ctx['last'] * 100, 'last': ctx['last']}
+
+
+def entry_far(entry, ctx):
+    return bool(entry is not None and ctx and abs(entry - ctx['last']) > max(4 * (ctx['atr'] or 0), ctx['last'] * 0.005))
+
+
+def market_prompt_line(ctx):
+    if not ctx:
+        return ''
+    return (f"\n📡 **بيانات السوق الفعلية (موثوقة ومحسوبة بالكود):** آخر سعر {fmt_price(ctx['last'])} | ATR(14)={fmt_price(ctx['atr'])} "
+            f"({ctx['atr_pct']:.3f}%) | أعلى/أدنى آخر 50 شمعة: {fmt_price(ctx['hi'])}/{fmt_price(ctx['lo'])}. "
+            f"استخدمها لمعايرة محور السعر وواقعية الوقف والأهداف؛ وإن تعارضت مع الصورة فاذكر ذلك صراحة ولا تخترع.")
+
+
+# ============================================
+# فلتر «لا تتداول» (ميزة 16)
+# ============================================
+NT_TEXT = {'news': ('خبر عالي التأثير قريب', 'High-impact news nearby'),
+           'dead': ('سوق ميت: التقلب أقل بكثير من المعتاد', 'Dead market: volatility far below normal'),
+           'mismatch': ('السعر في الصورة لا يطابق السوق الفعلي', 'Chart price does not match the live market'),
+           'tie': ('تضارب بين النماذج', 'Models disagree'),
+           'closed': ('السوق مغلق', 'Market closed'),
+           'quiet': ('سيولة ضعيفة (جلسة هادئة)', 'Thin liquidity (quiet session)')}
+NT_HARD = {'news', 'dead', 'mismatch', 'tie', 'closed'}
+
+
+def market_state(symbol, now=None):
+    """open / quiet / closed — لأصول السوق الحقيقي فقط (OTC والتحليل العام ⇒ open)"""
+    s = (symbol or '').upper()
+    if 'OTC' in s or s in ('CHART', ''):
+        return 'open'
+    now = now or datetime.now(timezone.utc)
+    wd, h = now.weekday(), now.hour + now.minute / 60
+    if wd == 5 or (wd == 4 and h >= 22) or (wd == 6 and h < 22):
+        return 'closed'
+    jpy_like = any(x in s for x in ('JPY', 'AUD', 'NZD'))
+    return 'quiet' if (h >= 22 or h < 6) and not jpy_like else 'open'
+
+
+def no_trade_reasons(symbol, news_events, ctx, mismatch=False, tie=False, now=None, dead_pct=50):
+    out = []
+    if news_events:
+        out.append('news')
+    if ctx and ctx.get('atr_ratio') is not None and ctx['atr_ratio'] * 100 < dead_pct:
+        out.append('dead')
+    if mismatch:
+        out.append('mismatch')
+    if tie:
+        out.append('tie')
+    st = market_state(symbol, now)
+    if st == 'closed':
+        out.append('closed')
+    elif st == 'quiet':
+        out.append('quiet')
+    return out
+
+
+def nt_lines(reasons, lang):
+    i = 1 if lang == 'en' else 0
+    return [("⛔ " if r in NT_HARD else "⚠️ ") + NT_TEXT[r][i] for r in reasons]
+
+
+# ============================================
+# تقييم آلي للإشارة (يغذّي تقرير القناة) — TP1 مقابل الوقف من الشموع الفعلية
+# ============================================
+def evaluate_trade(decision, entry, sl, tps, candles, since_ts, now_ts=None, max_hours=24):
+    """'win' | 'loss' | 'expired' | None(ما زالت مفتوحة). عند ملامسة الوقف والهدف بنفس الشمعة ⇒ loss (تحفّظ)."""
+    tp = next((t for t in tps if t is not None), None)
+    if decision not in ('buy', 'sell') or sl is None or tp is None:
+        return 'expired'
+    now_ts = now_ts or time.time()
+    entered = entry is None
+    for c in candles or []:
+        if c['t'] < since_ts:
+            continue
+        if not entered:
+            if c['l'] <= entry <= c['h']:
+                entered = True
+            continue
+        hit_sl = c['l'] <= sl if decision == 'buy' else c['h'] >= sl
+        hit_tp = c['h'] >= tp if decision == 'buy' else c['l'] <= tp
+        if hit_sl:
+            return 'loss'
+        if hit_tp:
+            return 'win'
+    return 'expired' if now_ts - since_ts > max_hours * 3600 else None
+
+
+def _sql_utc_to_ts(s):
+    try:
+        return datetime.strptime(str(s)[:19], '%Y-%m-%d %H:%M:%S').replace(tzinfo=timezone.utc).timestamp()
+    except ValueError:
+        return time.time()
+
+
+# ============================================
+# أداء النماذج والبروميتات (ميزة 45) + السلاسل الزمنية للوحة (44)
+# ============================================
+def _bucket(d, key, win):
+    b = d.setdefault(key, [0, 0])
+    b[0] += 1
+    b[1] += 1 if win else 0
+
+
+def model_performance(limit=3000):
+    """
+    نسب النجاح حسب النموذج/الأصل/الفريم/الجلسة/الوضع/النوع/إصدار البروميت.
+    الإشارة تُنسب للنموذج الذي صوّت لنفس القرار النهائي. النتيجة = التقييم الآلي إن وُجد وإلا ضغطة المستخدم.
+    """
+    with db_conn() as c:
+        rows = c.execute('''SELECT symbol, candle, kind, decision, models_json, COALESCE(auto_result, result), prompt_ver, session_key, mode
+                            FROM signals WHERE COALESCE(auto_result, result) IN ('win','loss') ORDER BY id DESC LIMIT ?''', (limit,)).fetchall()
+        lat_rows = c.execute("SELECT models_json FROM signals WHERE models_json IS NOT NULL ORDER BY id DESC LIMIT 500").fetchall()
+    dims = {k: {} for k in ('model', 'model×asset', 'asset', 'frame', 'session', 'mode', 'kind', 'prompt')}
+    for symbol, candle, kind, decision, mj, res, pv, sk, mode in rows:
+        win = res == 'win'
+        try:
+            models = json.loads(mj or '[]')
+        except ValueError:
+            models = []
+        frame = (candle or '').split(',')[0]
+        for m in models:
+            if m.get('ok') and m.get('decision') == decision:
+                _bucket(dims['model'], m['model'], win)
+                _bucket(dims['model×asset'], f"{m['model']} | {symbol}", win)
+        for dim, key in (('asset', symbol), ('frame', frame), ('session', sk or '—'), ('mode', mode or '—'), ('kind', kind or '—'), ('prompt', pv or '—')):
+            _bucket(dims[dim], key, win)
+    lat = {}
+    for (mj,) in lat_rows:
+        try:
+            for m in json.loads(mj or '[]'):
+                if m.get('latency_ms'):
+                    lat.setdefault(m['model'], []).append(m['latency_ms'])
+        except ValueError:
+            pass
+    out = {dim: sorted([(k, n, w, n - w, f"{w / n * 100:.0f}%") for k, (n, w) in d.items()], key=lambda x: -x[1]) for dim, d in dims.items()}
+    out['latency'] = {m: int(sum(v) / len(v)) for m, v in lat.items()}
+    out['total'] = len(rows)
+    return out
+
+
+def perf_text(top=5):
+    p = model_performance()
+    if not p['total']:
+        return "🧠 لا توجد إشارات محسومة النتيجة بعد (تحتاج تقييماً آلياً أو ضغطات «ربحت/خسرت»)."
+    names = {'model': '🤖 النماذج', 'asset': '💎 الأصول', 'frame': '⏱ الفريمات', 'session': '🌍 الجلسات', 'mode': '🛡 الوضع', 'kind': '📊 النوع', 'prompt': '🧪 البروميت'}
+    text = f"🧠 **أداء النماذج والبروميتات** (على {p['total']} إشارة محسومة)\n━━━━━━━━━━━━━━━━━━\n"
+    for dim, title in names.items():
+        rows = p[dim][:top]
+        if rows:
+            text += f"\n**{title}**\n" + "\n".join(f"• {k}: {w}✅/{l}❌ ({wr}) n={n}" for k, n, w, l, wr in rows) + "\n"
+    if p['latency']:
+        text += "\n⏱ **متوسط الاستجابة:** " + " | ".join(f"{m}: {ms}ms" for m, ms in p['latency'].items())
+    return text + "\n\nℹ️ عيّنات صغيرة (n<30) لا تُعتمد إحصائياً."
+
+
+def stats_timeseries(days=30):
+    dates = [(datetime.now(timezone.utc) - timedelta(days=i)).strftime('%Y-%m-%d') for i in range(days - 1, -1, -1)]
+    z = lambda: {d: 0 for d in dates}
+    ts = {'dates': dates, 'new_users': z(), 'analyses': z(), 'recs': z(), 'wins': z(), 'losses': z(), 'revenue': z(), 'active': z()}
+    since = f"-{days - 1} days"
+    with db_conn(SUB_DB) as c:
+        for d, n in c.execute("SELECT date(created_at), COUNT(*) FROM users WHERE created_at >= date('now', ?) GROUP BY 1", (since,)):
+            if d in ts['new_users']:
+                ts['new_users'][d] = n
+    with db_conn() as c:
+        for d, k, n in c.execute("SELECT date(created_at), COALESCE(kind,'analysis'), COUNT(*) FROM signals WHERE created_at >= date('now', ?) GROUP BY 1, 2", (since,)):
+            if d in ts['analyses']:
+                ts['recs' if k == 'rec' else 'analyses'][d] += n
+        for d, w, l in c.execute("SELECT date(created_at), SUM(COALESCE(auto_result,result)='win'), SUM(COALESCE(auto_result,result)='loss') FROM signals WHERE created_at >= date('now', ?) GROUP BY 1", (since,)):
+            if d in ts['wins']:
+                ts['wins'][d], ts['losses'][d] = w or 0, l or 0
+        for d, n in c.execute("SELECT date(created_at), COUNT(DISTINCT user_id) FROM signals WHERE created_at >= date('now', ?) GROUP BY 1", (since,)):
+            if d in ts['active']:
+                ts['active'][d] = n
+        for d, t, n in c.execute("SELECT date(used_at), subscription_type, COUNT(*) FROM activation_codes WHERE used_by IS NOT NULL AND used_at >= date('now', ?) GROUP BY 1, 2", (since,)):
+            if d in ts['revenue']:
+                ts['revenue'][d] += n * (SystemSettings.get(f'price_{t}', 0) or 0)
+    return {k: (v if k == 'dates' else [v[d] for d in dates]) for k, v in ts.items()}
+
+
+def _svg_wrap(w, h, body):
+    return f'<svg viewBox="0 0 {w} {h}" width="100%" style="max-width:{w}px" xmlns="http://www.w3.org/2000/svg" font-family="sans-serif" font-size="10">{body}</svg>'
+
+
+def svg_bars(labels, values, color='#4ecca3', w=560, h=150):
+    n = max(len(values), 1)
+    mx = max(list(values) + [1])
+    bw = (w - 40) / n
+    parts = [f'<line x1="30" y1="{h - 20}" x2="{w - 10}" y2="{h - 20}" stroke="#444"/>']
+    for i, v in enumerate(values):
+        bh = v / mx * (h - 40)
+        parts.append(f'<rect x="{30 + i * bw + 1:.1f}" y="{h - 20 - bh:.1f}" width="{max(bw - 2, 1):.1f}" height="{bh:.1f}" fill="{color}"><title>{html.escape(str(labels[i]))}: {v}</title></rect>')
+    parts.append(f'<text x="30" y="{h - 6}" fill="#aaa">{html.escape(str(labels[0]))[5:]}</text><text x="{w - 10}" y="{h - 6}" fill="#aaa" text-anchor="end">{html.escape(str(labels[-1]))[5:]}</text>')
+    parts.append(f'<text x="4" y="14" fill="#aaa">{mx:g}</text>')
+    return _svg_wrap(w, h, "".join(parts))
+
+
+def svg_line(labels, series, w=560, h=150):
+    """series: [(name, values, color)]"""
+    n = max(len(labels), 2)
+    mx = max([v for _, vals, _c in series for v in vals] + [1])
+    parts = [f'<line x1="30" y1="{h - 20}" x2="{w - 10}" y2="{h - 20}" stroke="#444"/>']
+    for k, (name, vals, color) in enumerate(series):
+        pts = " ".join(f"{30 + i * (w - 40) / (n - 1):.1f},{h - 20 - v / mx * (h - 40):.1f}" for i, v in enumerate(vals))
+        parts.append(f'<polyline fill="none" stroke="{color}" stroke-width="2" points="{pts}"/>')
+        parts.append(f'<text x="{40 + k * 110}" y="12" fill="{color}">● {html.escape(name)}</text>')
+    parts.append(f'<text x="30" y="{h - 6}" fill="#aaa">{html.escape(str(labels[0]))[5:]}</text><text x="{w - 10}" y="{h - 6}" fill="#aaa" text-anchor="end">{html.escape(str(labels[-1]))[5:]}</text>')
+    return _svg_wrap(w, h, "".join(parts))
+
+
+# ============================================
+# النشر بالقناة: اعتماد/مباشر + تقرير النتائج اليومي (ميزتا 50 و51)
+# ============================================
+def channel_eligible(p, agree, total):
+    return bool(SystemSettings.get('channel_auto_post', 1) == 1 and p.get('decision') in ('buy', 'sell') and p.get('levels_valid')
+                and (p.get('confidence') or 0) >= SystemSettings.get('channel_min_confidence', 85) and total > 0 and agree == total)
+
+
+async def post_to_channel(bot, sid, text):
+    channel = ChannelSettings.get('main')
+    if not channel:
+        return False
+    for ch in split_text(text):
+        await _send(bot, channel, ch)
+    SignalStore.mark_posted(sid)
+    return True
+
+
+async def publish_or_queue(context, sid, text, p, agree, total, symbol):
+    if not channel_eligible(p, agree, total):
+        return 'skipped'
+    if SystemSettings.get('channel_approval', 1) == 1:
+        pid = PendingPosts.create(sid, text)
+        dl = DEC_LABEL[p['decision']][0]
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton("✅ نشر", callback_data=f"pub_ok_{pid}"), InlineKeyboardButton("❌ رفض", callback_data=f"pub_no_{pid}")]])
+        prev = (f"📝 **توصية بانتظار الاعتماد** #{pid}\n💎 {symbol} — {dl} | ثقة {p['confidence']}%\n"
+                f"📍 {fmt_price(p['entry'])} | 🛑 {fmt_price(p['sl'])} | 🎯 {fmt_price(p['tp1'])}/{fmt_price(p['tp2'])}/{fmt_price(p['tp3'])}\n"
+                f"⏳ تنتهي صلاحيتها بعد {SystemSettings.get('approval_ttl_min', 15)} دقيقة.")
+        await notify_admins(context.bot, prev, perm='approve', reply_markup=kb)
+        return 'queued'
+    try:
+        await post_to_channel(context.bot, sid, text)
+        return 'posted'
+    except Exception as e:
+        log.warning("channel post: %s", e)
+        return 'failed'
+
+
+def build_channel_report(hours=24):
+    since = (datetime.now() - timedelta(hours=hours)).isoformat()
+    with db_conn() as c:
+        rows = c.execute('''SELECT symbol, decision, COALESCE(auto_result, result) FROM signals
+                            WHERE posted = 1 AND posted_at >= ? ORDER BY id''', (since,)).fetchall()
+    if not rows:
+        return None
+    w = sum(1 for r in rows if r[2] == 'win')
+    l = sum(1 for r in rows if r[2] == 'loss')
+    o = sum(1 for r in rows if r[2] not in ('win', 'loss', 'expired'))
+    ex = sum(1 for r in rows if r[2] == 'expired')
+    wr = f"{w / (w + l) * 100:.0f}%" if (w + l) else "—"
+    icon = {'win': '✅', 'loss': '❌', 'expired': '⌛', None: '⏳', 'draw': '➖'}
+    lines = "\n".join(f"{icon.get(r[2], '⏳')} {r[0]} — {DEC_LABEL.get(r[1], DEC_LABEL['wait'])[0]}" for r in rows[:15])
+    return (f"📊 **تقرير نتائج آخر {hours} ساعة — Obeida Trading**\n━━━━━━━━━━━━━━━━━━\n"
+            f"✅ رابحة: {w} | ❌ خاسرة: {l} | ⏳ مفتوحة: {o} | ⌛ لم تُفعَّل: {ex}\n🎯 نسبة النجاح: **{wr}**\n━━━━━━━━━━━━━━━━━━\n{lines}\n\n"
+            f"ℹ️ التقييم آلي: ملامسة TP1 قبل الوقف في بيانات السوق الفعلية (قد يختلف عن أسعار OTC). نعرض النتائج كاملة بما فيها الخاسرة.\n"
+            f"⚠️ ليست نصيحة مالية.")
+
+
+async def run_scheduled_broadcasts(bot):
+    for bid, aud, text, photo, buttons, by in Broadcasts.claim_due():
+        bc = {'aud': aud, 'text': text, 'photo': photo, 'buttons': [tuple(b) for b in json.loads(buttons or '[]')]}
+        try:
+            await _bc_run(bot, by, bc)
+            Broadcasts.finish(bid, 'sent')
+        except Exception as e:
+            Broadcasts.finish(bid, f"error: {e}")
+
+
+async def evaluate_pending_signals():
+    """يقيّم الإشارات المنشورة غير المحسومة من الشموع الفعلية"""
+    loop = asyncio.get_running_loop()
+    done = 0
+    for row in SignalStore.pending_eval():
+        sid, symbol, decision, entry, sl, tp1, tp2, tp3, created = row
+        candles = await loop.run_in_executor(None, fetch_candles, symbol, 'M1', 2000)
+        if not candles:
+            continue
+        res = evaluate_trade(decision, entry, sl, [tp1, tp2, tp3], candles, _sql_utc_to_ts(created))
+        if res:
+            SignalStore.set_auto_result(sid, res)
+            done += 1
+    return done
+
+
+# ============================================
 # تهيئة قواعد البيانات
 # ============================================
 def init_all_dbs():
@@ -2370,6 +3271,9 @@ def init_all_dbs():
     Admins.init_db()
     Usage.init_db()
     SignalStore.init_db()
+    Flags.init_db()
+    PendingPosts.init_db()
+    Broadcasts.init_db()
     log.info("✅ All DBs initialized")
 
 
@@ -2426,17 +3330,23 @@ SIGBTN = {'ar': {'win': '✅ ربحت', 'loss': '❌ خسرت', 'draw': '➖ ت�
 ANALYSIS_FEATURE = 'chart_analysis'
 
 
-def signal_kb(sid, lang, plan, p):
+def signal_kb(sid, lang, plan, p, uid=None):
     b = SIGBTN[lang]
     rows = [[InlineKeyboardButton(b['win'], callback_data=f"res_{sid}_win"),
              InlineKeyboardButton(b['loss'], callback_data=f"res_{sid}_loss"),
              InlineKeyboardButton(b['draw'], callback_data=f"res_{sid}_draw")]]
-    second = [InlineKeyboardButton(b['models'], callback_data=f"models_{sid}")]
-    if PLANS.get(plan, PLANS['trial'])['draw'] and p.get('levels_valid') and p.get('decision') in ('buy', 'sell'):
+    on = (lambda key: Flags.is_on(key, uid, plan)) if uid is not None else (lambda key: True)
+    second = []
+    if on('models_detail'):
+        second.append(InlineKeyboardButton(b['models'], callback_data=f"models_{sid}"))
+    if on('draw_levels') and p.get('levels_valid') and p.get('decision') in ('buy', 'sell'):
         second.append(InlineKeyboardButton(b['draw_lv'], callback_data=f"draw_{sid}"))
-    rows.append(second)
-    rows.append([InlineKeyboardButton(b['redo'], callback_data=f"redo_{sid}"),
-                 InlineKeyboardButton(b['calc'], callback_data=f"calc_{sid}")])
+    if second:
+        rows.append(second)
+    last = [InlineKeyboardButton(b['redo'], callback_data=f"redo_{sid}")]
+    if on('calc'):
+        last.append(InlineKeyboardButton(b['calc'], callback_data=f"calc_{sid}"))
+    rows.append(last)
     return InlineKeyboardMarkup(rows)
 
 
@@ -2466,13 +3376,24 @@ async def run_analysis(update, context, image_paths, symbol, frames, trade_time,
         st = get_user_setting(uid)
         mode, tz = st['analysis_mode'], st['country_timezone']
         session = get_market_session(uid, lang)
-        news = await loop.run_in_executor(None, upcoming_high_impact, symbol, SystemSettings.get('news_warning_minutes', 45))
-        prompt = build_prompt(symbol, frames, trade_time, session, lang, mode, len(b64s), tz, kind)
+        f_news = Flags.is_on('news_alerts', uid, plan)
+        f_mkt = Flags.is_on('market_data', uid, plan)
+        f_nt = Flags.is_on('no_trade_filter', uid, plan)
+
+        news = []
+        if f_news or f_nt:
+            news = await loop.run_in_executor(None, upcoming_high_impact, symbol, SystemSettings.get('news_warning_minutes', 45))
+        ctx = None
+        if f_mkt and symbol != 'CHART':
+            ctx = market_context(await loop.run_in_executor(None, fetch_candles, symbol, frames[0]))
+
+        prompt = build_prompt(symbol, frames, trade_time, session, lang, mode, len(b64s), tz, kind, market=ctx)
         results = await asyncio.gather(*[_call_model(m, prompt, b64s) for m in ANALYSIS_MODELS])
 
         recs = []
         for r in results:
-            rec = {'model': r['model'], 'ok': bool(r.get('ok')), 'kind': r.get('error_kind'), 'error': r.get('error')}
+            rec = {'model': r['model'], 'ok': bool(r.get('ok')), 'kind': r.get('error_kind'), 'error': r.get('error'),
+                   'latency_ms': r.get('latency_ms')}
             if r.get('ok'):
                 raw = tidy_model_text(clean_model_text(r['content']))
                 if is_invalid_image(raw):
@@ -2500,6 +3421,28 @@ async def run_analysis(update, context, image_paths, symbol, frames, trade_time,
         decision = 'wait' if cons['tie'] else p['decision']
         if mode == 'caution' and decision in ('buy', 'sell') and (p['confidence'] or 0) < 75:
             decision = 'wait'
+
+        # --- مقارنة مع السوق الفعلي (ميزة 3) ---
+        market_lines, mismatch = [], False
+        chk = price_check(primary.get('price'), ctx)
+        if chk:
+            if chk['ok']:
+                market_lines.append(f"📡 {'السعر الفعلي' if lang == 'ar' else 'Live price'}: {fmt_price(chk['last'])} ✓")
+            else:
+                mismatch = True
+                market_lines.append(("📡 ⚠️ السعر في الصورة %s يبعد %.2f%% عن السعر الفعلي %s — تأكد من الأصل والفريم." if lang == 'ar'
+                                     else "📡 ⚠️ Chart price %s is %.2f%% away from the live price %s — check asset/timeframe.")
+                                    % (fmt_price(primary.get('price')), chk['dev_pct'], fmt_price(chk['last'])))
+        if decision in ('buy', 'sell') and entry_far(p['entry'], ctx):
+            market_lines.append("⚠️ " + ("الدخول بعيد عن السعر الفعلي الحالي — قد تكون الإشارة قديمة." if lang == 'ar' else "Entry is far from the live price — the signal may be stale."))
+
+        # --- فلتر «لا تتداول» (ميزة 16) ---
+        nt, blocked = [], False
+        nt_mode = SystemSettings.get('no_trade_filter', 2)
+        if f_nt and nt_mode > 0 and decision in ('buy', 'sell'):
+            nt = no_trade_reasons(symbol, news, ctx, mismatch, False, dead_pct=SystemSettings.get('dead_market_ratio_pct', 50))
+            if nt_mode == 2 and any(r in NT_HARD for r in nt):
+                blocked, decision = True, 'wait'
         p['decision'] = decision
         if decision == 'wait':
             p['levels_valid'] = False
@@ -2519,9 +3462,16 @@ async def run_analysis(update, context, image_paths, symbol, frames, trade_time,
                  f"🤝 **{h['agree']}:** {agree_txt} — {dl}"]
         if cons['tie']:
             parts.append(h['tie'])
+        if blocked:
+            parts.append(("🚫 **تم تحويل القرار إلى انتظار — فلتر عدم التداول:**" if lang == 'ar' else "🚫 **Decision switched to wait — no-trade filter:**")
+                         + "\n" + "\n".join(nt_lines(nt, lang)))
         parts += ["", primary['raw']]
         extras = [rr_block(p, lang)] if decision in ('buy', 'sell') else []
-        extras += news_lines(news, lang) + session_warnings(lang, symbol=symbol)
+        extras += market_lines
+        extras += news_lines(news, lang) if f_news else []
+        extras += session_warnings(lang, symbol=symbol)
+        if nt and not blocked:
+            extras += nt_lines(nt, lang)
         extras = [e for e in extras if e]
         if extras:
             parts += ["", "━━━━━━━━━━━━━━━━━━"] + extras
@@ -2543,28 +3493,22 @@ async def run_analysis(update, context, image_paths, symbol, frames, trade_time,
 
         slim = [{k: v for k, v in r.items() if k != 'raw'} for r in recs]
         sid = SignalStore.add(uid, symbol if symbol != 'CHART' else (seen or 'CHART'), frames, trade_time, p, agree_txt, slim, text_core, plan, lang, kind)
+        SignalStore.tag(sid, prompt_ver=f"{PROMPT_VERSION}-{kind}", session_key=session.get('key'), mode=mode)
         for idx, cpath in enumerate(compressed):
             try:
                 shutil.copy2(cpath, keep_path(sid, idx))
             except Exception:
                 pass
-        await _deliver(message, wait_msg, final, signal_kb(sid, lang, plan, p))
+        await _deliver(message, wait_msg, final, signal_kb(sid, lang, plan, p, uid))
 
         if counted:
             Usage.inc(uid, 'analysis' if kind == 'analysis' else 'rec')
             SubscriptionSystem.increment_usage(uid, ANALYSIS_FEATURE if kind == 'analysis' else 'recommendation')
             ReferralSystem.add_points(uid, SystemSettings.get('analysis_points', 1), kind)
 
-        # القناة: التوصيات فقط (تحليلات الصور خاصة بصاحبها)
-        if (kind == 'rec' and SystemSettings.get('channel_auto_post', 1) == 1 and decision in ('buy', 'sell')
-                and (p['confidence'] or 0) >= SystemSettings.get('channel_min_confidence', 85)):
-            channel = ChannelSettings.get('main')
-            if channel:
-                try:
-                    for ch in split_text(text_core + "\n" + "\n".join(footer)):
-                        await _send(context.bot, channel, ch)
-                except Exception as e:
-                    log.warning("channel post: %s", e)
+        # القناة: التوصيات فقط — باعتماد الأدمن أو تلقائياً بشروط (ميزة 50)
+        if kind == 'rec' and decision in ('buy', 'sell'):
+            await publish_or_queue(context, sid, text_core + "\n" + "\n".join(footer), p, cons['agree'], cons['total'], symbol)
         return final
     except Exception as e:
         log.error("analysis exception: %s", e)
@@ -2630,6 +3574,13 @@ async def return_to_main(update, context):
     return MAIN_MENU
 
 
+async def _flag_gate(msg, uid, lang, key):
+    if Flags.is_on(key, uid):
+        return True
+    await _safe_reply(msg, tr('feature_off', lang))
+    return False
+
+
 async def deny_access(message, lang, reason, info=None, kind='analysis'):
     info = info or {}
     await _safe_reply(message, tr(reason, lang, limit=info.get('limit'), plan=plan_name(info.get('plan'), lang),
@@ -2678,10 +3629,12 @@ async def handle_main_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await referral_command(update, context)
         return MAIN_MENU
     if B('top'):
-        await show_leaderboard(msg, lang, 'points')
+        if await _flag_gate(msg, uid, lang, 'leaderboard'):
+            await show_leaderboard(msg, lang, 'points')
         return MAIN_MENU
     if B('redeem'):
-        await show_redeem(msg, uid, lang)
+        if await _flag_gate(msg, uid, lang, 'redeem'):
+            await show_redeem(msg, uid, lang)
         return MAIN_MENU
     if B('history'):
         await show_history(msg, uid, lang)
@@ -2689,6 +3642,8 @@ async def handle_main_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if B('settings'):
         return await show_settings_hub(update, context)
     if B('calc'):
+        if not await _flag_gate(msg, uid, lang, 'calc'):
+            return MAIN_MENU
         return await calc_start_text(update, context)
 
     if B('analyze') or B('recommend'):
@@ -2706,6 +3661,8 @@ async def handle_main_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return RECOMMENDATION_MODE
 
     if B('chat'):
+        if not await _flag_gate(msg, uid, lang, 'chat'):
+            return MAIN_MENU
         ok, reason, info = chat_access(uid)
         if not ok:
             await _safe_reply(msg, tr(reason, lang, limit=info.get('limit')), reply_markup=kb_for(uid, lang))
@@ -3167,7 +4124,7 @@ async def handle_recommendation(update, context):
         return RECOMMENDATION_MODE
 
     st = get_user_setting(uid)
-    n = PLANS.get(info['plan'], PLANS['trial'])['mtf']
+    n = PLANS.get(info['plan'], PLANS['trial'])['mtf'] if Flags.is_on('multi_timeframe', uid, info['plan']) else 1
     frames = mtf_frames(st['candle'], st['trade_time'], n)
     wait = await _safe_reply(msg, tr('rec_fetch', lang, symbol=symbol, frames=', '.join(frames)))
     loop = asyncio.get_running_loop()
@@ -3243,6 +4200,9 @@ async def calc_from_signal(update, context):
     await q.answer()
     uid = update.effective_user.id
     lang = get_lang(uid)
+    if not Flags.is_on('calc', uid):
+        await _safe_reply(q.message, tr('feature_off', lang))
+        return None
     sig = SignalStore.get(int(q.data.split('_')[1]))
     data = {}
     if sig and sig['user_id'] == uid and sig['entry'] and sig['sl']:
@@ -3344,10 +4304,15 @@ async def user_callback(update, context, data):
         return True
 
     if data.startswith("top_"):
+        if not Flags.is_on('leaderboard', uid):
+            return True
         await show_leaderboard(q.message, lang, data[4:], edit=True)
         return True
 
     if data.startswith("redeem_"):
+        if not Flags.is_on('redeem', uid):
+            await _safe_reply(q.message, tr('feature_off', lang))
+            return True
         hours = int(data.split('_')[1])
         cost = hours * SystemSettings.get('redeem_hour_cost', 20)
         if hours not in (1, 6, 24, 72) or not ReferralSystem.spend_points(uid, cost):
@@ -3374,6 +4339,9 @@ async def user_callback(update, context, data):
         sig = SignalStore.get(int(data.split('_')[1]))
         if not sig or sig['user_id'] != uid:
             return True
+        if not Flags.is_on('models_detail', uid):
+            await _safe_reply(q.message, tr('feature_off', lang))
+            return True
         try:
             models = json.loads(sig['models_json'] or '[]')
         except ValueError:
@@ -3394,7 +4362,7 @@ async def user_callback(update, context, data):
         sig = SignalStore.get(int(data.split('_')[1]))
         if not sig or sig['user_id'] != uid:
             return True
-        if not PLANS.get(get_plan(uid) or 'trial', PLANS['trial'])['draw']:
+        if not Flags.is_on('draw_levels', uid):
             await _safe_reply(q.message, "🔒 " + ("ميزة رسم المستويات لباقتي Pro و VIP." if lang == 'ar' else "Level drawing is for Pro and VIP plans."))
             return True
         src = keep_path(sig['id'], 0)
@@ -3747,11 +4715,13 @@ async def bc_show(update, context, edit=False):
             f"🖼 صورة: {'نعم' if bc['photo'] else 'لا'} | 🔘 أزرار: {len(bc['buttons'])}\n\n📝 المعاينة:\n{prev}\n\n"
             f"💡 للأزرار أضف أسطراً بالشكل: [النص|https://رابط]")
     rows = [[InlineKeyboardButton(("✅ " if a == bc['aud'] else "") + lbl, callback_data=f"bc_aud_{a}") for a, lbl in BC_AUD[:2]],
-            [InlineKeyboardButton(("✅ " if a == bc['aud'] else "") + lbl, callback_data=f"bc_aud_{a}") for a, lbl in BC_AUD[2:]],
-            [InlineKeyboardButton(lbl, callback_data=f"bc_tpl_{k}") for k, (lbl, _) in BC_TPL.items()],
-            [InlineKeyboardButton("✍️ كتابة / إرسال صورة", callback_data="bc_write")]]
+            [InlineKeyboardButton(("✅ " if a == bc['aud'] else "") + lbl, callback_data=f"bc_aud_{a}") for a, lbl in BC_AUD[2:]]]
+    rows += grid([InlineKeyboardButton(t, callback_data=f"bc_tpl_{k}") for k, t, _b in bc_menu_templates()], 3)
+    rows.append([InlineKeyboardButton("✍️ كتابة / صورة", callback_data="bc_write"), InlineKeyboardButton("🧩 القوالب", callback_data="bc_tpls"),
+                 InlineKeyboardButton("📋 المجدولة", callback_data="bc_list")])
     if bc['text'] or bc['photo']:
-        rows.append([InlineKeyboardButton("📤 إرسال الآن", callback_data="bc_send"), InlineKeyboardButton("🗑 مسح", callback_data="bc_clear")])
+        rows.append([InlineKeyboardButton("📤 إرسال الآن", callback_data="bc_send"), InlineKeyboardButton("⏰ جدولة", callback_data="bc_sched"),
+                     InlineKeyboardButton("🗑 مسح", callback_data="bc_clear")])
     kb = InlineKeyboardMarkup(rows)
     if edit and update.callback_query:
         if await _safe_edit(update.callback_query.message, text, reply_markup=kb):
@@ -3836,6 +4806,8 @@ async def admin_system(update, context):
     rows = [[InlineKeyboardButton(f"🛠 الصيانة: {'✅ مفعّلة' if m else '❌ متوقفة'}", callback_data="admin_sys_maint")],
             [InlineKeyboardButton("💾 نسخة احتياطية الآن", callback_data="admin_sys_backup"), InlineKeyboardButton("🩺 فحص الصحة", callback_data="admin_sys_health")],
             [InlineKeyboardButton("📤 تصدير الإشارات CSV", callback_data="admin_sys_export"), InlineKeyboardButton("📈 تقرير اليوم", callback_data="admin_sys_report")],
+            [InlineKeyboardButton("🚩 أعلام الميزات", callback_data="admin_sys_flags"), InlineKeyboardButton("🧠 أداء النماذج", callback_data="admin_sys_perf")],
+            [InlineKeyboardButton("📝 منشورات بانتظار الاعتماد", callback_data="admin_sys_pending"), InlineKeyboardButton("📊 تقرير القناة الآن", callback_data="admin_sys_chreport")],
             [InlineKeyboardButton("👮 الأدمن المساعدون", callback_data="admin_sys_admins")]]
     if Admins.is_owner(update.effective_user.id):
         rows.append([InlineKeyboardButton("🐘 ترحيل إلى PostgreSQL", callback_data="admin_sys_pg")])
@@ -3980,6 +4952,39 @@ async def admin_awaiting_router(update, context):
         ok = ActivationCodes.disable_code(text.upper().strip())
         audit(uid, 'disable_code', text.upper())
         await reply("✅ تم تعطيل الكود." if ok else "❌ غير موجود أو مستخدم مسبقاً.")
+    elif aw == 'bc_schedule' and Admins.has_perm(uid, 'broadcast'):
+        when = parse_when(text, get_user_timezone(uid))
+        if when is None or when <= datetime.now(timezone.utc).replace(tzinfo=None):
+            await reply("❌ وقت غير صالح أو في الماضي. أمثلة: `+30m` ، `21:30` ، `2026-12-01 18:00`")
+        else:
+            bc = _bc(context)
+            bid = Broadcasts.schedule(when, bc['aud'], bc['text'], bc['photo'], bc['buttons'], uid)
+            audit(uid, 'bc_schedule', bid, when.isoformat())
+            context.user_data.pop('awaiting', None)
+            context.user_data.pop('bc', None)
+            await reply(f"✅ جُدولت الإذاعة #{bid} على {when.strftime('%Y-%m-%d %H:%M')} UTC.")
+    elif aw == 'tpl_edit' and Admins.has_perm(uid, 'broadcast'):
+        context.user_data.pop('awaiting', None)
+        context.user_data.pop('awaiting_target', None)
+        ok = Broadcasts.save_template(target, '', text)
+        audit(uid, 'tpl_edit', target)
+        await reply("✅ تم حفظ القالب." if ok else "❌ فشل الحفظ.")
+    elif aw == 'tpl_new' and Admins.has_perm(uid, 'broadcast'):
+        context.user_data.pop('awaiting', None)
+        bits = [x.strip() for x in text.split('|', 2)]
+        ok = len(bits) == 3 and Broadcasts.save_template(bits[0].lower(), bits[1], bits[2])
+        audit(uid, 'tpl_new', bits[0] if bits else '')
+        await reply("✅ تمت إضافة القالب." if ok else "❌ الصيغة: `مفتاح | العنوان | النص` (المفتاح a-z0-9_ حتى 20).")
+    elif aw == 'flag_user' and Admins.has_perm(uid, 'settings'):
+        context.user_data.pop('awaiting', None)
+        context.user_data.pop('awaiting_target', None)
+        try:
+            a_uid, a_state = text.split()
+            ok = Flags.set_user(target, int(a_uid), a_state.lower())
+        except ValueError:
+            ok = False
+        audit(uid, 'flag_user', target, text)
+        await reply("✅ تم." if ok else "❌ الصيغة: `user_id allow|deny|clear`")
     else:
         context.user_data.pop('awaiting', None)
         return
@@ -3990,7 +4995,9 @@ async def admin_awaiting_router(update, context):
 # موزّع callbacks الأدمن
 # ============================================
 def _perm_for(d):
-    if d.startswith(('admin_ch_', 'admin_cfg')) or d == 'admin_back_settings':
+    if d.startswith('pub_'):
+        return 'approve'
+    if d.startswith(('admin_ch_', 'admin_cfg', 'admin_flag')) or d == 'admin_back_settings':
         return 'settings'
     if d.startswith(('admin_user_', 'admin_addsub_', 'admin_plan_', 'admin_apply_', 'admin_revokesub_', 'admin_block_',
                      'admin_msg_', 'admin_points_', 'admin_search', 'admin_back_users')):
@@ -4158,7 +5165,8 @@ async def admin_callback(update, context, data):
         await bc_show(update, context, edit=True)
     elif data.startswith('bc_tpl_'):
         bc = _bc(context)
-        bc['text'], bc['buttons'] = BC_TPL[data[len('bc_tpl_'):]][1], []
+        tpl = Broadcasts.get_template(data[len('bc_tpl_'):])
+        bc['text'], bc['buttons'] = (tpl[2] if tpl else bc['text']), []
         await bc_show(update, context, edit=True)
     elif data == 'bc_write':
         ud['awaiting'] = 'broadcast'
@@ -4175,6 +5183,75 @@ async def admin_callback(update, context, data):
         _bg_tasks.add(t)
         t.add_done_callback(_bg_tasks.discard)
         await _safe_reply(msg, "🚀 بدأت الإذاعة في الخلفية، سيصلك ملخص عند الانتهاء.")
+    elif data == 'bc_sched':
+        bc = _bc(context)
+        if not (bc['text'] or bc['photo']):
+            await _safe_reply(msg, "✍️ اكتب نص الإذاعة أولاً.")
+            return
+        ud['awaiting'] = 'bc_schedule'
+        await _safe_reply(msg, f"⏰ **متى؟** (بتوقيتك {get_user_timezone(uid)})\n`+30m` أو `+2h` أو `+1d`\n`21:30` (اليوم أو غداً)\n`2026-12-01 18:00`", reply_markup=kb_simple('ar', 'cancel'))
+    elif data == 'bc_list':
+        await show_bc_list(msg)
+    elif data.startswith('bc_cancel_'):
+        ok = Broadcasts.cancel(int(last()))
+        audit(uid, 'bc_cancel', last())
+        await _safe_reply(msg, "✅ أُلغيت." if ok else "❌ غير موجودة أو نُفّذت.")
+    elif data == 'bc_tpls':
+        await show_bc_templates(msg)
+    elif data.startswith('bc_tedit_'):
+        ud['awaiting'], ud['awaiting_target'] = 'tpl_edit', data[len('bc_tedit_'):]
+        await _safe_reply(msg, "✏️ أرسل النص الجديد للقالب:", reply_markup=kb_simple('ar', 'cancel'))
+    elif data.startswith('bc_tdel_'):
+        ok = Broadcasts.delete_template(data[len('bc_tdel_'):])
+        audit(uid, 'tpl_del', data[len('bc_tdel_'):])
+        await _safe_reply(msg, "✅ حُذف." if ok else "❌ غير موجود.")
+    elif data == 'bc_tnew':
+        ud['awaiting'] = 'tpl_new'
+        await _safe_reply(msg, "➕ أرسل: `مفتاح | العنوان | النص`\nالمفتاح: حروف إنجليزية صغيرة/أرقام/_ (حتى 20).", reply_markup=kb_simple('ar', 'cancel'))
+    elif data.startswith('pub_'):
+        await pub_callback(update, context, data)
+    elif data in ('admin_sys_flags', 'admin_flags'):
+        t, kb = flags_menu()
+        await _safe_reply(msg, t, reply_markup=kb)
+    elif data.startswith('admin_flagt_'):
+        key = data[len('admin_flagt_'):]
+        f = Flags.get(key)
+        if f:
+            Flags.set(key, enabled=not f['enabled'])
+            audit(uid, 'flag_toggle', key)
+        await show_flag_card(msg, key)
+    elif data.startswith('admin_flagp_'):
+        key, plan = data[len('admin_flagp_'):].rsplit('_', 1)
+        Flags.toggle_plan(key, plan)
+        audit(uid, 'flag_plan', key, plan)
+        await show_flag_card(msg, key)
+    elif data.startswith('admin_flagr_'):
+        key, n = data[len('admin_flagr_'):].rsplit('_', 1)
+        Flags.set(key, rollout=int(n))
+        audit(uid, 'flag_rollout', key, n)
+        await show_flag_card(msg, key)
+    elif data.startswith('admin_flagu_'):
+        ud['awaiting'], ud['awaiting_target'] = 'flag_user', data[len('admin_flagu_'):]
+        await _safe_reply(msg, "👤 أرسل: `user_id allow|deny|clear`", reply_markup=kb_simple('ar', 'cancel'))
+    elif data.startswith('admin_flag_'):
+        await show_flag_card(msg, data[len('admin_flag_'):])
+    elif data == 'admin_sys_perf':
+        await _safe_reply(msg, perf_text())
+    elif data == 'admin_sys_pending':
+        await show_pending(msg)
+    elif data == 'admin_sys_chreport':
+        rep_txt = build_channel_report(24)
+        if not rep_txt:
+            await _safe_reply(msg, "لا توجد إشارات منشورة خلال 24 ساعة.")
+        else:
+            await _safe_reply(msg, rep_txt, reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("📢 انشر بالقناة الآن", callback_data="admin_sys_chpost")]]))
+    elif data == 'admin_sys_chpost':
+        rep_txt, channel = build_channel_report(24), ChannelSettings.get('main')
+        if rep_txt and channel:
+            for ch in split_text(rep_txt):
+                await _send(context.bot, channel, ch)
+            audit(uid, 'channel_report', channel)
+            await _safe_reply(msg, "✅ نُشر التقرير.")
     # --- النظام ---
     elif data == 'admin_sys_maint':
         new = 0 if SystemSettings.get('maintenance', 0) == 1 else 1
@@ -4404,6 +5481,173 @@ async def migrate_command(update, context):
 
 
 # ============================================
+# واجهة الأدمن: أعلام الميزات / الاعتماد / الجدولة / الأداء (ميزات 56 و50 و55 و45)
+# ============================================
+def flags_menu():
+    rows = Flags.list()
+    text = "🚩 **أعلام الميزات**\n━━━━━━━━━━━━━━━━━━\n" + "\n".join(
+        f"{'✅' if f['enabled'] else '❌'} {f['label']} — {f['plans']} — {f['rollout']}%" + (f" — استثناءات {f['overrides']}" if f['overrides'] else '')
+        for f in rows) + "\n\nالأدمن يرى كل الميزات دائماً. اضغط ميزة لتعديلها."
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton(f"{'✅' if f['enabled'] else '❌'} {f['label']}", callback_data=f"admin_flag_{f['key']}")] for f in rows])
+    return text, kb
+
+
+def flag_card(key):
+    f = Flags.get(key)
+    if not f:
+        return None
+    cur = Flags.plans_set(f['plans'])
+    text = (f"🚩 **{FLAG_DEFS[key][0]}** (`{key}`)\nالحالة: {'✅ مفعّلة' if f['enabled'] else '❌ متوقفة'}\n"
+            f"الباقات: `{f['plans'] or 'لا شيء'}`\nنسبة الطرح: {f['rollout']}%\n\n"
+            f"الترتيب: استثناء المستخدم ← التفعيل العام ← الباقة ← نسبة الطرح.")
+    rows = [[InlineKeyboardButton("❌ إيقاف" if f['enabled'] else "✅ تفعيل", callback_data=f"admin_flagt_{key}")],
+            [InlineKeyboardButton(("✅ " if p in cur else "▫️ ") + p, callback_data=f"admin_flagp_{key}_{p}") for p in ALL_PLAN_KEYS],
+            [InlineKeyboardButton(f"{'●' if f['rollout'] == n else ''}{n}%", callback_data=f"admin_flagr_{key}_{n}") for n in (0, 10, 25, 50, 100)],
+            [InlineKeyboardButton("👤 استثناء مستخدم", callback_data=f"admin_flagu_{key}")],
+            [InlineKeyboardButton("🔙 رجوع", callback_data="admin_flags")]]
+    return text, InlineKeyboardMarkup(rows)
+
+
+async def show_flag_card(msg, key):
+    card = flag_card(key)
+    if not card:
+        await _safe_reply(msg, "❌ ميزة غير معروفة.")
+        return
+    if not await _safe_edit(msg, card[0], reply_markup=card[1]):
+        await _safe_reply(msg, card[0], reply_markup=card[1])
+
+
+async def pub_callback(update, context, data):
+    """pub_ok_<id> / pub_no_<id>: اعتماد أو رفض نشر توصية بالقناة"""
+    q = update.callback_query
+    uid = update.effective_user.id
+    _, act_, pid = data.split('_')
+    pid = int(pid)
+    post = PendingPosts.get(pid)
+    if not post:
+        await q.answer("غير موجود", show_alert=True)
+        return
+    if act_ == 'ok':
+        if not PendingPosts.decide(pid, uid, 'approved'):
+            await q.answer("سبق البتّ فيها أو انتهت مهلتها", show_alert=True)
+            return
+        ok = False
+        try:
+            ok = await post_to_channel(context.bot, post['signal_id'], post['text'])
+        except Exception as e:
+            log.warning("approved post failed: %s", e)
+        audit(uid, 'approve_post', pid, f"signal {post['signal_id']} ok={ok}")
+        await _safe_edit(q.message, f"{'✅ نُشرت' if ok else '⚠️ اعتُمدت لكن فشل النشر (تحقق من القناة)'} — #{pid} بواسطة {uid}")
+    else:
+        if PendingPosts.decide(pid, uid, 'rejected'):
+            audit(uid, 'reject_post', pid)
+            await _safe_edit(q.message, f"❌ رُفضت #{pid} بواسطة {uid}")
+        else:
+            await q.answer("سبق البتّ فيها", show_alert=True)
+
+
+async def show_pending(msg):
+    rows = PendingPosts.list_pending()
+    if not rows:
+        await _safe_reply(msg, "لا توجد منشورات بانتظار الاعتماد.")
+        return
+    for pid, sid, text, created in rows[:5]:
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton("✅ نشر", callback_data=f"pub_ok_{pid}"), InlineKeyboardButton("❌ رفض", callback_data=f"pub_no_{pid}")]])
+        await _safe_reply(msg, f"📝 #{pid} (إشارة {sid}) — {created[:16]}\n\n{text[:900]}", reply_markup=kb)
+
+
+def bc_menu_templates():
+    return Broadcasts.templates()[:6]
+
+
+async def show_bc_list(msg):
+    rows = Broadcasts.list_pending()
+    if not rows:
+        await _safe_reply(msg, "لا توجد إذاعات مجدولة.")
+        return
+    for bid, run_at, aud, text, photo, _b, _by in rows[:10]:
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton("🗑 إلغاء", callback_data=f"bc_cancel_{bid}")]])
+        await _safe_reply(msg, f"⏰ #{bid} — {run_at[:16]} UTC — {dict(BC_AUD).get(aud, aud)}\n{(text or '(صورة)')[:300]}", reply_markup=kb)
+
+
+async def show_bc_templates(msg):
+    tpls = Broadcasts.templates()
+    text = "🧩 **قوالب الإذاعة**\n" + "\n".join(f"• `{k}` — {t}" for k, t, _b in tpls)
+    rows = [[InlineKeyboardButton(f"✏️ {t}", callback_data=f"bc_tedit_{k}"), InlineKeyboardButton("🗑", callback_data=f"bc_tdel_{k}")] for k, t, _b in tpls]
+    rows.append([InlineKeyboardButton("➕ قالب جديد", callback_data="bc_tnew")])
+    await _safe_reply(msg, text, reply_markup=InlineKeyboardMarkup(rows))
+
+
+# ============================================
+# أوامر إضافية
+# ============================================
+@admin_cmd('settings')
+async def flag_command(update, context):
+    """/flag <key> on|off | rollout N | plans a,b|all | user <id> allow|deny|clear"""
+    a = context.args
+    try:
+        key, op = a[0], a[1].lower()
+        if key not in FLAG_DEFS:
+            raise ValueError
+        if op in ('on', 'off'):
+            ok = Flags.set(key, enabled=(op == 'on'))
+        elif op == 'rollout':
+            ok = Flags.set(key, rollout=int(a[2]))
+        elif op == 'plans':
+            ok = Flags.set(key, plans=a[2] if a[2] == 'all' else ','.join(p for p in a[2].split(',') if p in ALL_PLAN_KEYS))
+        elif op == 'user':
+            ok = Flags.set_user(key, int(a[2]), a[3].lower())
+        else:
+            raise ValueError
+    except Exception:
+        await _safe_reply(update.effective_message, "الاستخدام: `/flag <key> on|off` | `rollout N` | `plans basic,pro|all` | `user <id> allow|deny|clear`\nالمفاتيح: " + ", ".join(FLAG_DEFS))
+        return
+    audit(update.effective_user.id, 'flag', key, " ".join(a[1:]))
+    await _safe_reply(update.effective_message, "✅ تم." if ok else "❌ فشل.")
+
+
+@admin_cmd('stats')
+async def models_perf_command(update, context):
+    await _safe_reply(update.effective_message, perf_text())
+
+
+@admin_cmd('approve')
+async def pending_command(update, context):
+    await show_pending(update.effective_message)
+
+
+# ============================================
+# مهام إضافية
+# ============================================
+async def scheduled_bc_job(context: ContextTypes.DEFAULT_TYPE):
+    try:
+        await run_scheduled_broadcasts(context.bot)
+    except Exception as e:
+        log.error("scheduled broadcast job: %s", e)
+
+
+async def housekeeping_job(context: ContextTypes.DEFAULT_TYPE):
+    """كل 10 دقائق: إنهاء مهلة الاعتماد + تقييم الإشارات المنشورة + تقرير القناة اليومي"""
+    try:
+        PendingPosts.expire_old()
+        await evaluate_pending_signals()
+    except Exception as e:
+        log.error("housekeeping: %s", e)
+    now = datetime.now(timezone.utc)
+    if (SystemSettings.get('channel_daily_report', 1) == 1 and now.hour == SystemSettings.get('channel_report_hour_utc', 20)
+            and SystemSettings.get('last_channel_report_day') != utc_day()):
+        SystemSettings.set('last_channel_report_day', utc_day())
+        rep = build_channel_report(24)
+        channel = ChannelSettings.get('main')
+        if rep and channel:
+            try:
+                for ch in split_text(rep):
+                    await _send(context.bot, channel, ch)
+            except Exception as e:
+                log.warning("channel report: %s", e)
+
+
+# ============================================
 # المهام الدورية (ميزات 38 و39 و44 و58)
 # ============================================
 async def daily_backup_job(context: ContextTypes.DEFAULT_TYPE):
@@ -4473,7 +5717,6 @@ app = Flask(__name__)
 app.secret_key = SECRET_KEY
 app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE='Lax',
                   SESSION_COOKIE_SECURE=os.environ.get('COOKIE_SECURE') == '1')
-_login_fails = {}
 
 
 def login_required(f):
@@ -4494,9 +5737,12 @@ def _csrf_ok():
     return bool(tok) and hmac.compare_digest(tok, request.form.get('csrf', ''))
 
 
-def tg_send(chat_id, text):
+def tg_send(chat_id, text, html_mode=False):
     try:
-        requests.post(f"https://api.telegram.org/bot{TOKEN}/sendMessage", json={'chat_id': chat_id, 'text': text}, timeout=10)
+        payload = {'chat_id': chat_id, 'text': md_to_html(text) if html_mode else text}
+        if html_mode:
+            payload['parse_mode'] = 'HTML'
+        requests.post(f"https://api.telegram.org/bot{TOKEN}/sendMessage", json=payload, timeout=10)
     except Exception:
         pass
 
@@ -4519,13 +5765,28 @@ PANEL_HTML = """<!DOCTYPE html><html lang="ar" dir="rtl"><head><meta charset="UT
 table{width:100%;border-collapse:collapse}th,td{padding:8px;text-align:right;border-bottom:1px solid rgba(255,255,255,.08);font-size:.9em}th{color:#e94560}
 input,select{padding:8px;border-radius:6px;border:1px solid #444;background:#0b1020;color:#fff}button{padding:8px 14px;border:0;border-radius:6px;background:#e94560;color:#fff;cursor:pointer}
 button.g2{background:#0f3460}.msg{background:rgba(78,204,163,.15);border:1px solid #4ecca3;color:#4ecca3;padding:10px;border-radius:8px;margin-bottom:12px}
-.err{background:rgba(233,69,96,.15);border-color:#e94560;color:#e94560}form.i{display:inline}code{background:#000;padding:2px 6px;border-radius:4px}.tw{overflow-x:auto}</style></head><body><div class="c">
+.err{background:rgba(233,69,96,.15);border-color:#e94560;color:#e94560}form.i{display:inline}code{background:#000;padding:2px 6px;border-radius:4px}.tw{overflow-x:auto}.g2c{display:grid;grid-template-columns:repeat(auto-fit,minmax(340px,1fr));gap:12px}textarea{padding:8px;border-radius:6px;border:1px solid #444;background:#0b1020;color:#fff}.fl{padding:10px 0;border-bottom:1px solid rgba(255,255,255,.08)}</style></head><body><div class="c">
 <div class="hd"><h1 style="margin:0">👑 Obeida Trading — V{{ v }}</h1></div>
 <div class="nav">{% for t,l in tabs %}<a class="{{ 'on' if t==tab else '' }}" href="?tab={{ t }}">{{ l }}</a>{% endfor %}<a href="{{ url_for('logout') }}">خروج</a></div>
 {% if message %}<div class="msg">{{ message }}</div>{% endif %}{% if error %}<div class="msg err">{{ error }}</div>{% endif %}
 {% if codes_new %}<div class="card"><h3>🎫 الأكواد المولّدة</h3>{% for c in codes_new %}<code>{{ c }}</code><br>{% endfor %}</div>{% endif %}
 
-{% if tab=='users' %}
+{% if tab=='dashboard' %}
+<div class="g"><div class="card st">المستخدمون<b>{{ stats.total_users }}</b>نشطون {{ stats.active_users }}</div>
+<div class="card st">إشارات (كل الوقت)<b>{{ sig.total }}</b>نجاح {{ sig.winrate }}</div>
+<div class="card st">إيراد تقديري 7 أيام<b>{{ rev7 }}</b></div>
+<div class="card st">منشورات بانتظار الاعتماد<b>{{ pending|length }}</b></div></div>
+<div class="g2c">
+<div class="card"><h3>👥 مستخدمون جدد/يوم</h3>{{ ch_users|safe }}</div>
+<div class="card"><h3>📈 التحليلات والتوصيات/يوم</h3>{{ ch_sig|safe }}</div>
+<div class="card"><h3>🎯 رابحة وخاسرة/يوم</h3>{{ ch_wl|safe }}</div>
+<div class="card"><h3>💰 إيراد تقديري/يوم</h3>{{ ch_rev|safe }}</div>
+<div class="card"><h3>🟢 مستخدمون نشطون/يوم</h3>{{ ch_act|safe }}</div></div>
+{% if pending %}<div class="card"><h3>📝 بانتظار الاعتماد</h3><div class="tw"><table><tr><th>#</th><th>النص</th><th>وقت</th><th></th></tr>
+{% for p in pending %}<tr><td>{{ p[0] }}</td><td style="white-space:pre-wrap">{{ p[2][:300] }}</td><td>{{ p[3][:16] }}</td><td>
+<form class="i" method="POST" action="{{ url_for('act') }}"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="pid" value="{{ p[0] }}">
+<button name="action" value="pub_ok">✅ نشر</button><button class="g2" name="action" value="pub_no">❌ رفض</button></form></td></tr>{% endfor %}</table></div></div>{% endif %}
+{% elif tab=='users' %}
 <div class="g"><div class="card st">المستخدمون<b>{{ stats.total_users }}</b></div><div class="card st">نشطون<b>{{ stats.active_users }}</b></div>
 <div class="card st">محظورون<b>{{ stats.blocked_users }}</b></div><div class="card st">إشارات<b>{{ sig.total }}</b>نجاح {{ sig.winrate }}</div></div>
 <div class="card"><form method="GET"><input type="hidden" name="tab" value="users"><input name="q" value="{{ q }}" placeholder="بحث: ID / username / اسم"><button>🔍</button></form>
@@ -4545,6 +5806,37 @@ button.g2{background:#0f3460}.msg{background:rgba(78,204,163,.15);border:1px sol
 <button name="action" value="gen">توليد</button></form></div>
 <div class="card"><h3>📋 المتاحة ({{ codes.available }} / الكل {{ codes.total }})</h3><div class="tw"><table><tr><th>الكود</th><th>الباقة</th><th>النوع</th><th>تاريخ</th><th></th></tr>
 {% for c in unused %}<tr><td><code>{{ c[0] }}</code></td><td>{{ c[5] }}</td><td>{{ c[1] }}</td><td>{{ (c[3] or '')[:16] }}</td><td><form class="i" method="POST" action="{{ url_for('act') }}"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="code" value="{{ c[0] }}"><button class="g2" name="action" value="disable_code">تعطيل</button></form></td></tr>{% endfor %}</table></div></div>
+{% elif tab=='models' %}
+<div class="card"><h3>🧠 أداء النماذج والبروميتات — {{ perf.total }} إشارة محسومة</h3>
+<p>تُنسب الإشارة للنموذج الذي صوّت لنفس القرار النهائي. النتيجة: التقييم الآلي ثم ضغطة المستخدم. عيّنات صغيرة (n&lt;30) لا تُعتمد.</p>
+{% if perf.latency %}<p>⏱ {% for m,ms in perf.latency.items() %}{{ m }}: {{ ms }}ms &nbsp; {% endfor %}</p>{% endif %}</div>
+{% for dim,title in [('model','🤖 النماذج'),('model×asset','🤖×💎 نموذج × أصل'),('asset','💎 الأصول'),('frame','⏱ الفريمات'),('session','🌍 الجلسات'),('mode','🛡 الوضع'),('kind','📊 النوع'),('prompt','🧪 البروميت')] %}
+<div class="card"><h3>{{ title }}</h3><div class="tw"><table><tr><th>المفتاح</th><th>n</th><th>✅</th><th>❌</th><th>النسبة</th></tr>
+{% for r in perf[dim][:15] %}<tr><td>{{ r[0] }}</td><td>{{ r[1] }}</td><td>{{ r[2] }}</td><td>{{ r[3] }}</td><td>{{ r[4] }}</td></tr>{% endfor %}</table></div></div>{% endfor %}
+{% elif tab=='flags' %}
+<div class="card"><h3>🚩 أعلام الميزات</h3><p>الترتيب: استثناء المستخدم ← التفعيل العام ← الباقة ← نسبة الطرح. الأدمن يرى كل شيء.</p>
+{% for f in flags %}<div class="fl"><form class="i" method="POST" action="{{ url_for('act') }}"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="key" value="{{ f.key }}">
+<b>{{ f.label }}</b> <code>{{ f.key }}</code> &nbsp;
+<select name="enabled"><option value="1" {{ 'selected' if f.enabled }}>✅ مفعّلة</option><option value="0" {{ 'selected' if not f.enabled }}>❌ متوقفة</option></select>
+<input name="plans" value="{{ f.plans }}" title="all أو basic,pro,vip,trial" style="width:170px">
+<input name="rollout" type="number" min="0" max="100" value="{{ f.rollout }}" style="width:70px">% &nbsp;استثناءات: {{ f.overrides }}
+<button name="action" value="set_flag">حفظ</button></form></div>{% endfor %}</div>
+<div class="card"><h3>👤 استثناء مستخدم</h3><form method="POST" action="{{ url_for('act') }}"><input type="hidden" name="csrf" value="{{ csrf }}">
+<select name="key">{% for f in flags %}<option value="{{ f.key }}">{{ f.key }}</option>{% endfor %}</select><input name="uid" placeholder="ID" required>
+<select name="state"><option>allow</option><option>deny</option><option>clear</option></select><button name="action" value="flag_user">تطبيق</button></form></div>
+{% elif tab=='broadcast' %}
+<div class="card"><h3>⏰ جدولة إذاعة</h3><form method="POST" action="{{ url_for('act') }}"><input type="hidden" name="csrf" value="{{ csrf }}">
+<select name="aud">{% for a,l in auds %}<option value="{{ a }}">{{ l }}</option>{% endfor %}</select>
+<input name="when" placeholder="+30m أو 21:30 أو 2026-12-01 18:00" required style="width:260px"><input name="tz" value="UTC" style="width:140px" title="المنطقة الزمنية">
+<br><textarea name="text" rows="5" style="width:100%;margin:8px 0" required placeholder="نص الإذاعة (يدعم **غامق**). أضف أزرار بأسطر: [النص|https://رابط]"></textarea>
+<button name="action" value="sched_add">جدولة</button></form></div>
+<div class="card"><h3>📋 المجدولة</h3><div class="tw"><table><tr><th>#</th><th>UTC</th><th>الفئة</th><th>النص</th><th></th></tr>
+{% for b in sched %}<tr><td>{{ b[0] }}</td><td>{{ b[1][:16] }}</td><td>{{ b[2] }}</td><td>{{ (b[3] or '(صورة)')[:120] }}</td><td><form class="i" method="POST" action="{{ url_for('act') }}"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="bid" value="{{ b[0] }}"><button class="g2" name="action" value="sched_cancel">إلغاء</button></form></td></tr>{% endfor %}</table></div></div>
+<div class="card"><h3>🧩 القوالب</h3>{% for k,t,body in tpls %}<form method="POST" action="{{ url_for('act') }}" class="fl" style="display:block"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="key" value="{{ k }}">
+<code>{{ k }}</code> <input name="title" value="{{ t }}"><br><textarea name="body" rows="3" style="width:100%;margin:6px 0">{{ body }}</textarea>
+<button name="action" value="tpl_save">حفظ</button> <button class="g2" name="action" value="tpl_del">حذف</button></form>{% endfor %}
+<form method="POST" action="{{ url_for('act') }}"><input type="hidden" name="csrf" value="{{ csrf }}"><h4>➕ قالب جديد</h4><input name="key" placeholder="مفتاح a-z0-9_" required><input name="title" placeholder="العنوان"><br>
+<textarea name="body" rows="3" style="width:100%;margin:6px 0" placeholder="النص" required></textarea><button name="action" value="tpl_save">إضافة</button></form></div>
 {% elif tab=='settings' %}
 <div class="card"><h3>⚙️ إعدادات النظام</h3><div class="tw"><table>{% for k,m in meta %}<tr><td>{{ m[1] }}</td><td><form class="i" method="POST" action="{{ url_for('act') }}"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="key" value="{{ k }}">
 {% if m[0]=='bool' %}<select name="value"><option value="1" {{ 'selected' if vals[k]==1 }}>✅</option><option value="0" {{ 'selected' if vals[k]==0 }}>❌</option></select>{% else %}<input name="value" value="{{ vals[k] }}" style="width:260px">{% endif %}
@@ -4569,8 +5861,7 @@ def healthz():
 def login():
     if request.method == 'POST':
         ip, now = _ip(), time.time()
-        fails = [t for t in _login_fails.get(ip, []) if now - t < 600]
-        _login_fails[ip] = fails
+        fails = [t for t in Cache.get_value(f"loginfail:{ip}", []) if now - t < 600]
         if len(fails) >= 5:
             return render_template_string(LOGIN_HTML, error="محاولات كثيرة. انتظر 10 دقائق."), 429
         u, p = request.form.get('username', ''), request.form.get('password', '')
@@ -4578,9 +5869,9 @@ def login():
             session.clear()
             session['logged_in'] = True
             session['csrf'] = secrets.token_hex(16)
-            _login_fails.pop(ip, None)
+            Cache.delete(f"loginfail:{ip}")
             return redirect(url_for('panel'))
-        fails.append(now)
+        Cache.set(f"loginfail:{ip}", fails + [now], 600)
         return render_template_string(LOGIN_HTML, error="بيانات خاطئة")
     return render_template_string(LOGIN_HTML)
 
@@ -4594,18 +5885,40 @@ def logout():
 @app.route('/admin')
 @login_required
 def panel():
-    tab = request.args.get('tab', 'users')
+    tab = request.args.get('tab', 'dashboard')
     q = request.args.get('q', '').strip()
     users = SubscriptionSystem.find_users(q, 50) if q else SubscriptionSystem.get_all_users(limit=50)
     with db_conn() as c:
-        signals = c.execute("SELECT id, user_id, symbol, decision, confidence, agreement, result, created_at FROM signals ORDER BY id DESC LIMIT 50").fetchall()
+        signals = c.execute("SELECT id, user_id, symbol, decision, confidence, agreement, COALESCE(auto_result, result), created_at FROM signals ORDER BY id DESC LIMIT 50").fetchall()
+    extra = {'pending': [], 'perf': {'total': 0, 'latency': {}}, 'flags': [], 'sched': [], 'tpls': []}
+    if tab == 'dashboard':
+        ts = stats_timeseries(30)
+        extra.update(ch_users=svg_bars(ts['dates'], ts['new_users']),
+                     ch_sig=svg_line(ts['dates'], [('تحليلات', ts['analyses'], '#4ecca3'), ('توصيات', ts['recs'], '#e94560')]),
+                     ch_wl=svg_line(ts['dates'], [('رابحة', ts['wins'], '#4ecca3'), ('خاسرة', ts['losses'], '#e94560')]),
+                     ch_rev=svg_bars(ts['dates'], ts['revenue'], '#f5a623'), ch_act=svg_bars(ts['dates'], ts['active'], '#3b82f6'),
+                     rev7=sum(ts['revenue'][-7:]), pending=PendingPosts.list_pending())
+    elif tab == 'models':
+        extra['perf'] = model_performance()
+    elif tab == 'flags':
+        extra['flags'] = Flags.list()
+    elif tab == 'broadcast':
+        extra.update(sched=Broadcasts.list_pending(), tpls=Broadcasts.templates())
     codes_new = session.pop('codes_new', None)
     return render_template_string(
         PANEL_HTML, v=VERSION, tab=tab, q=q, users=users, signals=signals, stats=SubscriptionSystem.get_stats(),
-        codes=ActivationCodes.get_stats(), unused=ActivationCodes.list_codes(100), sig=SignalStore.stats(),
+        codes=ActivationCodes.get_stats(), unused=ActivationCodes.list_codes(100), sig=SignalStore.stats(), auds=BC_AUD,
         meta=list(SETTINGS_META.items()), vals={k: SystemSettings.get(k) for k in SETTINGS_META}, types=list(SUBSCRIPTION_TYPES),
-        tabs=[('users', '👥 المستخدمون'), ('codes', '🎫 الأكواد'), ('settings', '⚙️ الإعدادات'), ('signals', '📈 الإشارات')],
-        message=request.args.get('message'), error=request.args.get('error'), csrf=session.get('csrf', ''), codes_new=codes_new)
+        tabs=[('dashboard', '📊 اللوحة'), ('users', '👥 المستخدمون'), ('codes', '🎫 الأكواد'), ('broadcast', '📨 الإذاعة'),
+              ('flags', '🚩 الأعلام'), ('models', '🧠 الأداء'), ('settings', '⚙️ الإعدادات'), ('signals', '📈 الإشارات')],
+        message=request.args.get('message'), error=request.args.get('error'), csrf=session.get('csrf', ''), codes_new=codes_new, **extra)
+
+
+@app.route('/admin/api/stats')
+@login_required
+def api_stats():
+    from flask import jsonify
+    return jsonify(stats_timeseries(min(90, max(7, int(request.args.get('days', 30))))))
 
 
 @app.route('/admin/action', methods=['POST'])
@@ -4663,6 +5976,57 @@ def act():
             SystemSettings.set(key, val, 0)
             audit(0, 'web_setting', key, val)
             msg = "تم الحفظ"
+        elif a == 'set_flag':
+            tab = 'flags'
+            plans = f.get('plans', 'all').strip().lower() or 'all'
+            if plans != 'all':
+                plans = ','.join(p for p in plans.split(',') if p in ALL_PLAN_KEYS)
+            Flags.set(f['key'], enabled=f.get('enabled') == '1', plans=plans, rollout=int(f.get('rollout') or 100))
+            audit(0, 'web_flag', f['key'], f"{f.get('enabled')} {plans} {f.get('rollout')}")
+            msg = "تم حفظ العلم"
+        elif a == 'flag_user':
+            tab = 'flags'
+            ok = Flags.set_user(f['key'], int(f['uid']), f['state'])
+            msg, err = ("تم", None) if ok else (None, "فشل")
+        elif a == 'sched_add':
+            tab = 'broadcast'
+            when = parse_when(f['when'], f.get('tz') or 'UTC')
+            body, btns = parse_buttons(f['text'])
+            if when is None or when <= datetime.now(timezone.utc).replace(tzinfo=None) or not body:
+                err = "وقت غير صالح/في الماضي أو نص فارغ"
+            else:
+                bid = Broadcasts.schedule(when, f['aud'], body, None, btns, ADMIN_ID)
+                audit(0, 'web_bc_schedule', bid, when.isoformat())
+                msg = f"جُدولت الإذاعة #{bid} على {when.strftime('%Y-%m-%d %H:%M')} UTC"
+        elif a == 'sched_cancel':
+            tab = 'broadcast'
+            msg = "أُلغيت" if Broadcasts.cancel(int(f['bid'])) else None
+            err = None if msg else "غير موجودة"
+        elif a == 'tpl_save':
+            tab = 'broadcast'
+            ok = Broadcasts.save_template(f['key'].strip().lower(), f.get('title', ''), f['body'])
+            msg, err = ("تم حفظ القالب", None) if ok else (None, "مفتاح/نص غير صالح")
+        elif a == 'tpl_del':
+            tab = 'broadcast'
+            Broadcasts.delete_template(f['key'])
+            msg = "حُذف القالب"
+        elif a in ('pub_ok', 'pub_no'):
+            tab = 'dashboard'
+            pid = int(f['pid'])
+            if a == 'pub_ok':
+                post = PendingPosts.get(pid)
+                channel = ChannelSettings.get('main')
+                if post and channel and PendingPosts.decide(pid, 0, 'approved'):
+                    for part in split_text(post['text']):
+                        tg_send(channel, part, html_mode=True)
+                    SignalStore.mark_posted(post['signal_id'])
+                    audit(0, 'web_approve_post', pid)
+                    msg = "تم النشر"
+                else:
+                    err = "سبق البتّ أو انتهت المهلة أو لا توجد قناة"
+            else:
+                PendingPosts.decide(pid, 0, 'rejected')
+                msg = "رُفضت"
     except (KeyError, ValueError, TypeError) as e:
         err = f"خطأ في المدخلات: {e}"
     return redirect(url_for('panel', tab=tab, message=msg, error=err))
@@ -4676,6 +6040,8 @@ async def post_init(application: Application):
     if jq:
         jq.run_daily(daily_backup_job, time=datetime.strptime("03:00", "%H:%M").time().replace(tzinfo=timezone.utc))
         jq.run_repeating(hourly_job, interval=3600, first=90)
+        jq.run_repeating(housekeeping_job, interval=600, first=120)
+        jq.run_repeating(scheduled_bc_job, interval=60, first=30)
         log.info("✅ Job queue ready")
     else:
         log.warning("JobQueue غير متاح: ثبّت python-telegram-bot[job-queue] لتفعيل التذكيرات والتقارير والنسخ.")
@@ -4691,7 +6057,7 @@ async def main_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             pass
     if await user_callback(update, context, data):
         return
-    if data.startswith(('admin_', 'bc_')):
+    if data.startswith(('admin_', 'bc_', 'pub_')):
         await admin_callback(update, context, data)
 
 
@@ -4737,7 +6103,7 @@ def build_application():
     cmds = [("admin", start_admin_cmd), ("reply", reply_command), ("set_conf", set_conf_command), ("set_price", set_price_command),
             ("add_sub", add_sub_command), ("extend", extend_command), ("gen_code", gen_code_command), ("del_code", del_code_command),
             ("add_admin", add_admin_command), ("del_admin", del_admin_command), ("promo_new", promo_new_command),
-            ("promo_list", promo_list_command), ("promo_off", promo_off_command), ("health", health_command),
+            ("promo_list", promo_list_command), ("flag", flag_command), ("models_perf", models_perf_command), ("pending", pending_command), ("promo_off", promo_off_command), ("health", health_command),
             ("backup", backup_command), ("maintenance", maintenance_command), ("find", find_command),
             ("report", report_command), ("migrate_pg", migrate_command), ("account", account_command),
             ("referral", referral_command), ("promo", promo_command), ("top", top_command)]
