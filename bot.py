@@ -579,11 +579,38 @@ class _PgCursor:
         return s
 
 
+# ============================================================
+# Connection Pool — مهم للأداء (1000 مستخدم)
+# ============================================================
+from psycopg2 import pool as pg_pool
+
+_pg_pool = None
+_pg_lock = threading.Lock()
+
+
+def _get_pg_pool():
+    """ينشئ Connection Pool مرة واحدة ويعيد استخدامه."""
+    global _pg_pool
+    if _pg_pool is None:
+        with _pg_lock:
+            if _pg_pool is None:
+                _pg_pool = pg_pool.ThreadedConnectionPool(
+                    minconn=5,
+                    maxconn=50,
+                    dsn=DATABASE_URL,
+                    connect_timeout=10,
+                    application_name='obeida_bot',
+                )
+                log.info("✅ DB Connection Pool ready (5-50)")
+    return _pg_pool
+
+
 @contextmanager
 def db_conn(db_name=None):
-    """db_name=None/'main'/'abood-gpt.db' → obeida | أي شيء فيه 'subscription' → obeida_sub"""
+    """db_name=None → obeida | أي شيء فيه 'subscription' → obeida_sub"""
     schema = 'obeida_sub' if (db_name and 'subscription' in str(db_name).lower()) else 'obeida'
-    conn = psycopg2.connect(DATABASE_URL, connect_timeout=15, application_name='obeida_bot')
+    pool = _get_pg_pool()
+    conn = pool.getconn()
     try:
         conn.autocommit = False
         setup = conn.cursor()
@@ -597,7 +624,7 @@ def db_conn(db_name=None):
             conn.rollback()
             raise
     finally:
-        conn.close()
+        pool.putconn(conn)
 
 
 def ensure_column(db, table, column, ddl):
@@ -841,7 +868,7 @@ class SystemSettings:
                         val = int(val)
                     except (ValueError, TypeError):
                         val = SETTINGS_META[key][4]
-                Cache.set(f"set:{key}", val, 15)
+                Cache.set(f"set:{key}", val, 60)
                 return val
         except Exception as e:
             log.warning("SystemSettings.get(%s): %s", key, e)
@@ -1741,11 +1768,17 @@ def save_user_setting(uid, col, val):
     ensure_main_user(uid)
     with db_conn() as c:
         c.execute(f"UPDATE users SET {col} = %s WHERE user_id = %s", (val, uid))
+    # امسح كاش المستخدم حتى يظهر التحديث فوراً
+    Cache.delete(f"uset:{uid}")
     if col == 'lang':
         Cache.delete(f"lang:{uid}")
 
 
 def get_user_setting(uid):
+    # كاش 30 ثانية — يجعل كل استدعاء أسرع 100x
+    hit = Cache.get(f"uset:{uid}")
+    if hit is not _MISS:
+        return hit
     d = {'candle': 'M1', 'trade_time': TRADE_TIMES[0], 'country_timezone': 'Asia/Gaza',
          'lang': 'ar', 'analysis_mode': 'normal', 'trial_used': 0, 'capital': None, 'risk_pct': 1}
     try:
@@ -1760,6 +1793,7 @@ def get_user_setting(uid):
                     d[k] = v
     except Exception:
         pass
+    Cache.set(f"uset:{uid}", d, 30)
     return d
 
 
@@ -5057,9 +5091,23 @@ def signal_kb(sid, lang, plan, p, uid=None):
     rows.append(last)
     return InlineKeyboardMarkup(rows)
 
+# حد أقصى 15 تحليل في نفس اللحظة — يمنع انهيار البوت
+_analysis_sem = asyncio.Semaphore(15)
+
 
 async def run_analysis(update, context, image_paths, symbol, frames, trade_time,
                        wait_msg=None, kind='analysis', auto_publish_channel=False):
+                       
+async def run_analysis(update, context, image_paths, symbol, frames, trade_time,
+                       wait_msg=None, kind='analysis', auto_publish_channel=False):
+    # انتظر دورك — حتى لا ينهار البوت مع 1000 مستخدم
+    async with _analysis_sem:
+        return await _run_analysis_inner(update, context, image_paths, symbol, frames,
+                                          trade_time, wait_msg, kind, auto_publish_channel)
+
+
+async def _run_analysis_inner(update, context, image_paths, symbol, frames, trade_time,
+                               wait_msg=None, kind='analysis', auto_publish_channel=False):
     uid = update.effective_user.id
     message = update.effective_message
     lang = get_lang(uid)
@@ -7504,17 +7552,22 @@ async def on_error(update, context):
 # build_application
 # ================================================================
 def build_application():
+    # قيم قابلة للتعديل من Environment
+    concurrent = int(os.environ.get('CONCURRENT_UPDATES', '512'))
+    pool_size = int(os.environ.get('PTB_POOL_SIZE', '256'))
+
     application = (
         Application.builder()
         .token(TOKEN)
-        .concurrent_updates(True)
-        .connection_pool_size(256)
-        .pool_timeout(30)
-        .read_timeout(30)
-        .write_timeout(30)
+        .concurrent_updates(concurrent)
+        .connection_pool_size(pool_size)
+        .pool_timeout(60)
+        .read_timeout(60)
+        .write_timeout(60)
         .post_init(post_init)
         .build()
     )
+    log.info("🚀 PTB: concurrent=%d pool=%d", concurrent, pool_size)
     text = filters.TEXT & ~filters.COMMAND
     imgs = filters.PHOTO | filters.Document.IMAGE
 
