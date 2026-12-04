@@ -5091,19 +5091,10 @@ def signal_kb(sid, lang, plan, p, uid=None):
     rows.append(last)
     return InlineKeyboardMarkup(rows)
 
-# حد أقصى 15 تحليل في نفس اللحظة — يمنع انهيار البوت
-_analysis_sem = asyncio.Semaphore(15)
-
-
-async def run_analysis(update, context, image_paths, symbol, frames, trade_time,
-                       wait_msg=None, kind='analysis', auto_publish_channel=False):
-                       
-async def run_analysis(update, context, image_paths, symbol, frames, trade_time,
-                       wait_msg=None, kind='analysis', auto_publish_channel=False):
-    # انتظر دورك — حتى لا ينهار البوت مع 1000 مستخدم
-    async with _analysis_sem:
-        return await _run_analysis_inner(update, context, image_paths, symbol, frames,
-                                          trade_time, wait_msg, kind, auto_publish_channel)
+async def _run_analysis_inner(update, context, image_paths, symbol, frames, trade_time,
+                               wait_msg=None, kind='analysis', auto_publish_channel=False):
+    uid = update.effective_user.id
+    message = update.effective_message
 
 
 async def _run_analysis_inner(update, context, image_paths, symbol, frames, trade_time,
