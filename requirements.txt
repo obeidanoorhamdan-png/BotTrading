@@ -10,3 +10,7 @@ emoji
 pytz
 pytz-deprecation-shim
 cryptography
+python-telegram-bot[job-queue]
+psycopg2-binary
+cryptography
+redis
