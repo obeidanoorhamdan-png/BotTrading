@@ -17,3 +17,13 @@ redis
 psycopg2-binary
 psycopg2-pool
 redis
+python-telegram-bot[job-queue]
+flask
+requests
+pytz
+Pillow
+matplotlib
+psycopg2-binary
+gunicorn
+# اختياري
+redis
