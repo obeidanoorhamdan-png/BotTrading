@@ -16,7 +16,9 @@ import html
 import io
 import json
 import logging
+import functools
 import os
+import queue
 import re
 import secrets
 import shutil
@@ -44,7 +46,7 @@ from telegram import (
 from telegram.constants import ParseMode
 from telegram.error import BadRequest, Forbidden, NetworkError, RetryAfter, TimedOut
 from telegram.ext import (
-    Application, ApplicationHandlerStop, CallbackQueryHandler, CommandHandler,
+    Application, ApplicationHandlerStop, BaseUpdateProcessor, CallbackQueryHandler, CommandHandler,
     ContextTypes, ConversationHandler, MessageHandler, TypeHandler, filters,
 )
 
@@ -352,6 +354,7 @@ M = {  # key: (ar, en)
     'analyzing_rec': ("📈 **جاري إعداد التوصية...**\n⏳ 10-30 ثانية", "📈 **Preparing the signal...**\n⏳ 10-30 seconds"),
     'chat_free_note': ("ℹ️ متبقي لك {n} رسالة مجانية اليوم.", "ℹ️ {n} free message(s) left today."),
     'blocked': ("🚫 حسابك محظور. تواصل مع الإدارة.", "🚫 Your account is blocked. Contact support."),
+    'busy': ("⏳ تحليلك السابق ما زال قيد التنفيذ، انتظر اكتماله.", "⏳ Your previous analysis is still running, please wait."),
     'img_fail': ("❌ فشل قراءة الصورة. حاول مرة أخرى.", "❌ Could not read the image. Try again."),
     'img_invalid': ("⚠️ الصورة غير صالحة للتحليل.\nأرسل لقطة أوضح تظهر فيها الشموع والأسعار والوقت.", "⚠️ The image is not valid for analysis.\nSend a clearer screenshot showing candles, prices and time."),
     'err_auth': ("❌ خطأ في مفتاح مزوّد الذكاء الاصطناعي. تم إبلاغ الإدارة.", "❌ AI provider key error. Admin notified."),
@@ -461,13 +464,44 @@ def ensure_column(db, table, column, ddl):
             c.commit()
 
 
+class BgWriter:
+    """طابور كتابة خلفي: عمليات التسجيل/الإحصاء غير الحرجة لا تحجب حلقة الأحداث ولا تؤخر ردّ المستخدم"""
+    def __init__(self, workers=3):
+        self.q = queue.Queue(maxsize=20000)
+        for i in range(workers):
+            threading.Thread(target=self._run, daemon=True, name=f"bgwriter-{i}").start()
+
+    def _run(self):
+        while True:
+            fn, a, kw = self.q.get()
+            try:
+                fn(*a, **kw)
+            except Exception as e:
+                log.debug("bg write failed: %s", e)
+
+    def submit(self, fn, *a, **kw):
+        try:
+            self.q.put_nowait((fn, a, kw))
+        except queue.Full:
+            log.warning("bg queue full — dropping a low-priority write")
+
+
+bg = BgWriter()
+
+
+async def adb(fn, *a, **kw):
+    """يشغّل دالة متزامنة (قاعدة بيانات/شبكة) في خيط منفصل كي لا تتجمّد الاستجابة لباقي المستخدمين"""
+    return await asyncio.get_running_loop().run_in_executor(None, functools.partial(fn, *a, **kw))
+
+
+def _log_change_sync(action, user_id, details):
+    with db_conn() as c:
+        c.execute("INSERT INTO data_log (action, user_id, details) VALUES (?, ?, ?)", (action, user_id, str(details)[:500]))
+        c.commit()
+
+
 def log_change(action, user_id, details=""):
-    try:
-        with db_conn() as c:
-            c.execute("INSERT INTO data_log (action, user_id, details) VALUES (?, ?, ?)", (action, user_id, str(details)[:500]))
-            c.commit()
-    except Exception:
-        pass
+    bg.submit(_log_change_sync, action, user_id, details)
 
 
 def now_iso():
@@ -596,6 +630,28 @@ class SystemSettings:
             c.commit()
 
     @staticmethod
+    def load_all():
+        """استعلام واحد يملأ كاش كل الإعدادات (بدل استعلام لكل مفتاح)"""
+        if Cache.get("set:__all") is not _MISS:
+            return
+        try:
+            with db_conn() as c:
+                rows = c.execute("SELECT key, value FROM system_settings").fetchall()
+            for k, v in rows:
+                meta = SETTINGS_META.get(k)
+                if meta and meta[0] == 'text':
+                    val = v
+                else:
+                    try:
+                        val = int(v)
+                    except ValueError:
+                        val = v
+                Cache.set(f"set:{k}", val, 15)
+            Cache.set("set:__all", 1, 15)
+        except Exception as e:
+            log.warning("settings load_all: %s", e)
+
+    @staticmethod
     def get(key, default=None):
         meta = SETTINGS_META.get(key)
         hit = Cache.get(f"set:{key}")
@@ -719,15 +775,19 @@ class Admins:
     def has_perm(uid, perm):
         if uid == ADMIN_ID:
             return True
-        try:
-            with db_conn() as c:
-                row = c.execute("SELECT perms FROM admins WHERE user_id = ?", (uid,)).fetchone()
-            if not row:
+        perms = Cache.get(f"perm:{uid}")
+        if perms is _MISS:
+            try:
+                with db_conn() as c:
+                    row = c.execute("SELECT perms FROM admins WHERE user_id = ?", (uid,)).fetchone()
+                perms = row[0] if row else ''
+            except Exception:
                 return False
-            perms = row[0].split(',')
-            return 'all' in perms or perm in perms
-        except Exception:
+            Cache.set(f"perm:{uid}", perms, 20)
+        if not perms:
             return False
+        lst = perms.split(',')
+        return 'all' in lst or perm in lst
 
     @staticmethod
     def add(uid, perms, by):
@@ -738,6 +798,7 @@ class Admins:
             c.execute("INSERT OR REPLACE INTO admins (user_id, perms, added_by) VALUES (?, ?, ?)", (uid, perms, by))
             c.commit()
         Cache.delete(f"adm:{uid}")
+        Cache.delete(f"perm:{uid}")
         return True
 
     @staticmethod
@@ -782,9 +843,15 @@ class Usage:
 
     @staticmethod
     def today(uid, feature):
+        ck = f"use:{uid}:{utc_day()}:{feature}"
+        hit = Cache.get(ck)
+        if hit is not _MISS:
+            return hit
         with db_conn() as c:
             row = c.execute("SELECT count FROM daily_usage WHERE user_id=? AND day=? AND feature=?", (uid, utc_day(), feature)).fetchone()
-        return row[0] if row else 0
+        v = row[0] if row else 0
+        Cache.set(ck, v, 60)
+        return v
 
     @staticmethod
     def inc(uid, feature):
@@ -792,6 +859,7 @@ class Usage:
             c.execute('''INSERT INTO daily_usage (user_id, day, feature, count) VALUES (?, ?, ?, 1)
                          ON CONFLICT(user_id, day, feature) DO UPDATE SET count = daily_usage.count + 1''', (uid, utc_day(), feature))
             c.commit()
+        Cache.delete(f"use:{uid}:{utc_day()}:{feature}")
 
 
 def plan_limit(plan, feature):
@@ -1286,7 +1354,9 @@ class SubscriptionSystem:
 
     @staticmethod
     def register_user(uid, username=None, first_name=None, last_name=None, language_code=None, is_bot=False):
-        """يرجع True إذا كان المستخدم جديداً"""
+        """يرجع True إذا كان المستخدم جديداً. التحديث الدوري لـ last_active مرة/دقيقة فقط لتخفيف الضغط"""
+        if Cache.get(f"seen:{uid}") is not _MISS:
+            return False
         with db_conn(SUB_DB) as c:
             exists = c.execute("SELECT 1 FROM users WHERE user_id = ?", (uid,)).fetchone()
             if exists:
@@ -1296,6 +1366,7 @@ class SubscriptionSystem:
                 c.execute("INSERT INTO users (user_id, username, first_name, last_name, language_code, is_bot) VALUES (?,?,?,?,?,?)",
                           (uid, username, first_name, last_name, language_code, is_bot))
             c.commit()
+        Cache.set(f"seen:{uid}", 1, 60)
         return not exists
 
     @staticmethod
@@ -1389,6 +1460,10 @@ class SubscriptionSystem:
 
     @staticmethod
     def increment_usage(uid, feature):
+        bg.submit(SubscriptionSystem._increment_usage_sync, uid, feature)
+
+    @staticmethod
+    def _increment_usage_sync(uid, feature):
         try:
             with db_conn(SUB_DB) as c:
                 c.execute('''INSERT INTO usage_stats (user_id, feature, count) VALUES (?, ?, 1)
@@ -1537,6 +1612,7 @@ def save_user_setting(uid, col, val):
         c.execute(f"UPDATE users SET {col} = ? WHERE user_id = ?", (val, uid))
         c.commit()
     Cache.delete(f"us:{uid}")
+    Cache.delete(f"risk:{uid}")
     if col == 'lang':
         Cache.delete(f"lang:{uid}")
 
@@ -1587,14 +1663,19 @@ def consume_trial(uid):
 
 
 def get_risk_profile(uid):
+    hit = Cache.get(f"risk:{uid}")
+    if hit is not _MISS:
+        return tuple(hit)
+    res = (None, 1.0)
     try:
         with db_conn() as c:
             row = c.execute("SELECT capital, risk_pct FROM users WHERE user_id = ?", (uid,)).fetchone()
         if row and row[0]:
-            return float(row[0]), float(row[1] or 1)
+            res = (float(row[0]), float(row[1] or 1))
     except Exception:
         pass
-    return None, 1.0
+    Cache.set(f"risk:{uid}", list(res), 60)
+    return res
 
 
 # ============================================
@@ -1725,6 +1806,26 @@ class Flags:
             for k, (_label, plans) in FLAG_DEFS.items():
                 c.execute("INSERT OR IGNORE INTO feature_flags (key, enabled, plans, rollout) VALUES (?, 1, ?, 100)", (k, plans))
             c.commit()
+
+    @staticmethod
+    def load_all():
+        if Cache.get("flag:__all") is not _MISS:
+            return
+        with db_conn() as c:
+            rows = c.execute("SELECT key, enabled, plans, rollout FROM feature_flags").fetchall()
+        for k, e, p, r in rows:
+            Cache.set(f"flag:{k}", {'enabled': bool(e), 'plans': p or '', 'rollout': r}, 15)
+        Cache.set("flag:__all", 1, 15)
+
+    @staticmethod
+    def preload_user(uid):
+        if Cache.get(f"flagu:__all:{uid}") is not _MISS:
+            return
+        with db_conn() as c:
+            rows = dict(c.execute("SELECT key, state FROM feature_flag_users WHERE user_id = ?", (uid,)).fetchall())
+        for k in FLAG_DEFS:
+            Cache.set(f"flagu:{k}:{uid}", rows.get(k), 15)
+        Cache.set(f"flagu:__all:{uid}", 1, 15)
 
     @staticmethod
     def get(key):
@@ -2043,6 +2144,10 @@ class MsgLog:
 
     @staticmethod
     def add(chat_id, message_id, kind='misc', ref_id=None):
+        bg.submit(MsgLog._add_sync, chat_id, message_id, kind, ref_id)
+
+    @staticmethod
+    def _add_sync(chat_id, message_id, kind='misc', ref_id=None):
         try:
             with db_conn() as c:
                 c.execute("INSERT OR IGNORE INTO bot_messages (chat_id, message_id, kind, ref_id, created_at) VALUES (?,?,?,?,?)",
@@ -2213,6 +2318,35 @@ def cleanup_old_images(max_age_hours=3):
                 safe_remove(p)
     except Exception:
         pass
+
+
+# ============================================
+# تسخين الكاش لكل تحديث (يعمل في خيط منفصل فلا يحجب الحلقة)
+# ============================================
+def warm_user(uid, username=None, first_name=None, last_name=None, language_code=None, is_bot=False):
+    """يملأ كاش كل ما تحتاجه معالجات هذا المستخدم باستعلامات قليلة، لتصبح قراءات المعالج من الذاكرة"""
+    if Cache.get(f"warm:{uid}") is not _MISS:
+        return
+    SystemSettings.load_all()
+    Flags.load_all()
+    if uid:
+        SubscriptionSystem.register_user(uid, username, first_name, last_name, language_code, is_bot)
+        Admins.is_admin(uid)
+        SubscriptionSystem.is_blocked(uid)
+        SubscriptionSystem.check_subscription(uid)
+        get_user_setting(uid)
+        get_lang(uid)
+        Flags.preload_user(uid)
+        for f in ('analysis', 'rec', 'chat'):
+            Usage.today(uid, f)
+    Cache.set(f"warm:{uid}", 1, 5)
+
+
+async def warm_cache(update, context):
+    u = update.effective_user
+    if not u:
+        return
+    await adb(warm_user, u.id, u.username, u.first_name, u.last_name, u.language_code, u.is_bot)
 
 
 # ============================================
@@ -2731,7 +2865,15 @@ async def _chat_call(body, timeout=60, retries=2):
     return {'ok': False, 'error_kind': kind, 'error': detail, 'status': status}
 
 
+_model_sem = asyncio.Semaphore(int(os.environ.get('MODEL_CONCURRENCY', '40')))      # حد أقصى لطلبات المزوّد المتزامنة (يمنع 429 عند الذروة)
+
+
 async def _call_model(model, prompt, images_b64, max_tokens=4000):
+    async with _model_sem:
+        return await _call_model_inner(model, prompt, images_b64, max_tokens)
+
+
+async def _call_model_inner(model, prompt, images_b64, max_tokens=4000):
     content = [{"type": "text", "text": prompt}] + [{"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b}"}} for b in images_b64]
     body = {"model": model, "messages": [{"role": "user", "content": content}], "max_tokens": max_tokens, "temperature": 0.1, "top_p": 0.9}
     t0 = time.time()
@@ -3679,6 +3821,26 @@ def signal_kb(sid, lang, plan, p, uid=None):
     return InlineKeyboardMarkup(rows)
 
 
+def _persist_analysis(uid, counted, trial, sym_store, frames, trade_time, p, agree_txt, slim, text_core, plan, lang, kind, session_key, mode, source, compressed):
+    """تُنفَّذ في خيط: حفظ الإشارة + الكود المخفي + نسخ الصور المؤقتة + العدّادات"""
+    trial_after = 0
+    if counted and trial:
+        consume_trial(uid)
+        trial_after = trial_left(uid)
+    sid = SignalStore.add(uid, sym_store, frames, trade_time, p, agree_txt, slim, text_core, plan, lang, kind)
+    SignalStore.tag(sid, prompt_ver=f"{PROMPT_VERSION}-{kind}", session_key=session_key, mode=mode, hidden_code=new_hidden_code(), source=source)
+    for idx, cpath in enumerate(compressed):
+        try:
+            shutil.copy2(cpath, keep_path(sid, idx))
+        except Exception:
+            pass
+    if counted:
+        Usage.inc(uid, 'analysis' if kind == 'analysis' else 'rec')
+        SubscriptionSystem.increment_usage(uid, ANALYSIS_FEATURE if kind == 'analysis' else 'recommendation')
+        ReferralSystem.add_points(uid, SystemSettings.get('analysis_points', 1), kind)
+    return sid, trial_after
+
+
 async def analyze_core(uid, image_paths, symbol, frames, trade_time, kind='analysis', source='manual', skip_access=False):
     """
     يرجع dict: status = ok | denied | invalid | error | imgfail
@@ -3793,30 +3955,19 @@ async def analyze_core(uid, image_paths, symbol, frames, trade_time, kind='analy
         calc_txt = "\n".join(calc_lines(uid, symbol, p, lang)) if decision in ('buy', 'sell') else ''
 
         counted = decision in ('buy', 'sell')
-        notes = []
-        if counted:
-            if info.get('trial'):
-                consume_trial(uid)
-                left = trial_left(uid)
-                notes.append(tr('trial_line' if left > 0 else 'trial_over', lang, n=left))
-        else:
-            notes.append(h['counted_no'])
-        final = text_core + ("\n" + calc_txt if calc_txt else '') + "\n" + "\n".join(footer) + ("\n" + "\n".join(notes) if notes else '')
-
         agree_txt = f"{cons['agree']}/{cons['total']}"
         slim = [{k: v for k, v in r.items() if k != 'raw'} for r in recs]
         sym_store = symbol if symbol != 'CHART' else (seen or 'CHART')
-        sid = SignalStore.add(uid, sym_store, frames, trade_time, p, agree_txt, slim, text_core, plan, lang, kind)
-        SignalStore.tag(sid, prompt_ver=f"{PROMPT_VERSION}-{kind}", session_key=session.get('key'), mode=mode, hidden_code=new_hidden_code(), source=source)
-        for idx, cpath in enumerate(compressed):
-            try:
-                shutil.copy2(cpath, keep_path(sid, idx))
-            except Exception:
-                pass
+        # كل الكتابات (حفظ الإشارة، العدّادات، النقاط) في خيط منفصل: لا تحجب باقي المستخدمين
+        sid, trial_after = await adb(_persist_analysis, uid, counted, bool(info.get('trial')), sym_store, frames, trade_time, p, agree_txt, slim,
+                                     text_core, plan, lang, kind, session.get('key'), mode, source, compressed)
+        notes = []
         if counted:
-            Usage.inc(uid, 'analysis' if kind == 'analysis' else 'rec')
-            SubscriptionSystem.increment_usage(uid, ANALYSIS_FEATURE if kind == 'analysis' else 'recommendation')
-            ReferralSystem.add_points(uid, SystemSettings.get('analysis_points', 1), kind)
+            if info.get('trial'):
+                notes.append(tr('trial_line' if trial_after > 0 else 'trial_over', lang, n=trial_after))
+        else:
+            notes.append(h['counted_no'])
+        final = text_core + ("\n" + calc_txt if calc_txt else '') + "\n" + "\n".join(footer) + ("\n" + "\n".join(notes) if notes else '')
         return {'status': 'ok', 'final': final, 'text_core': text_core, 'footer': footer, 'p': p, 'sid': sid, 'decision': decision,
                 'cons': cons, 'plan': plan, 'lang': lang, 'counted': counted}
     except Exception as e:
@@ -3836,9 +3987,16 @@ async def run_analysis(update, context, image_paths, symbol, frames, trade_time,
     message = update.effective_message
     lang = get_lang(uid)
     i = 1 if lang == 'en' else 0
-    if wait_msg is None:
-        wait_msg = await _safe_reply(message, tr('analyzing' if kind == 'analysis' else 'analyzing_rec', lang))
-    res = await analyze_core(uid, image_paths, symbol, frames, trade_time, kind)
+    if Cache.get(f"busy:{uid}") is not _MISS:                 # تحليل واحد لكل مستخدم في آن واحد (يمنع الضغط المتكرر)
+        await _safe_reply(message, tr('busy', lang))
+        return None
+    Cache.set(f"busy:{uid}", 1, 180)
+    try:
+        if wait_msg is None:
+            wait_msg = await _safe_reply(message, tr('analyzing' if kind == 'analysis' else 'analyzing_rec', lang))
+        res = await analyze_core(uid, image_paths, symbol, frames, trade_time, kind)
+    finally:
+        Cache.delete(f"busy:{uid}")
     st = res['status']
     if st == 'denied':
         info = res['info']
@@ -4058,13 +4216,12 @@ async def show_my_account(update, context):
         sub = "❌ —"
     lim = lambda f: ('∞' if plan_limit(plan, f) < 0 else plan_limit(plan, f))
     trial = f"🎁 {tr('trial_line', lang, n=trial_left(uid))}\n" if not ok and trial_left(uid) > 0 else ''
-    stats = SubscriptionSystem.get_user_stats(uid)
-    sg = SignalStore.stats(uid)
-    disc = Promo.get_discount(uid)
+    stats, sg, disc, pts, refs = await adb(lambda: (SubscriptionSystem.get_user_stats(uid), SignalStore.stats(uid), Promo.get_discount(uid),
+                                                    ReferralSystem.get_points(uid), ReferralSystem.get_referral_count(uid)))
     text = tr('account', lang, uid=uid, name=user.first_name or '—', uname=user.username or '—', sub=sub, end=end_info,
               au=Usage.today(uid, 'analysis'), al=lim('analyses'), ru=Usage.today(uid, 'rec'), rl=lim('recs'), cu=Usage.today(uid, 'chat'), cl=lim('chat'), trial=trial,
               an=stats.get(ANALYSIS_FEATURE, 0), ch=stats.get('chat', 0), rc=stats.get('recommendation', 0), w=sg['win'], l=sg['loss'], d=sg['draw'], wr=sg['winrate'],
-              pts=ReferralSystem.get_points(uid), refs=ReferralSystem.get_referral_count(uid), disc=(f"🎟 {disc}%" if disc else ''))
+              pts=pts, refs=refs, disc=(f"🎟 {disc}%" if disc else ''))
     kb = InlineKeyboardMarkup([[InlineKeyboardButton("📋 نسخ" if lang == 'ar' else "📋 Copy", callback_data="copy_acc")]])
     context.user_data['copy_acc'] = strip_md(text)
     await _safe_reply(update.effective_message, text, reply_markup=kb)
@@ -4072,11 +4229,11 @@ async def show_my_account(update, context):
 
 async def show_redeem(msg, uid, lang):
     cost = SystemSettings.get('trial_points_cost', 5)
-    refs = ReferralSystem.get_referral_count(uid)
+    refs, pts_now = await adb(lambda: (ReferralSystem.get_referral_count(uid), ReferralSystem.get_points(uid)))
     bot_username = (await msg.get_bot().get_me()).username
     kb = InlineKeyboardMarkup([[InlineKeyboardButton(("🎁 شراء كود تجريبي 3 ساعات" if lang == 'ar' else "🎁 Get 3h trial") + f" — {cost}⭐", callback_data="redeem_trial")],
                                [InlineKeyboardButton("🛒 " + ("المتجر" if lang == 'ar' else "Store"), callback_data="st_home")]])
-    await _safe_reply(msg, tr('redeem', lang, pts=ReferralSystem.get_points(uid), refs=refs, rp=SystemSettings.get('referral_points', 1), cost=cost,
+    await _safe_reply(msg, tr('redeem', lang, pts=pts_now, refs=refs, rp=SystemSettings.get('referral_points', 1), cost=cost,
                               tiers=ReferralSystem.tiers_text(lang, refs), link=ReferralSystem.get_referral_link(bot_username, uid)), reply_markup=kb)
 
 
@@ -4085,7 +4242,7 @@ async def referral_command(update, context):
 
 
 async def show_leaderboard(msg, lang, kind, edit=False):
-    rows = ReferralSystem.leaderboard(kind, 10)
+    rows = await adb(ReferralSystem.leaderboard, kind, 10)
     kname = ("النقاط" if kind == 'points' else "الإحالات") if lang == 'ar' else ("Points" if kind == 'points' else "Referrals")
     text = tr('top_title', lang, kind=kname)
     if not rows:
@@ -4102,7 +4259,7 @@ async def show_leaderboard(msg, lang, kind, edit=False):
 
 
 async def show_history(msg, uid, lang):
-    rows = SignalStore.recent(uid, 10)
+    rows = await adb(SignalStore.recent, uid, 10)
     if not rows:
         await _safe_reply(msg, tr('history_empty', lang))
         return
@@ -4110,7 +4267,7 @@ async def show_history(msg, uid, lang):
     text = tr('history_title', lang)
     for sid, sym, dec, conf, res, created, knd in rows:
         text += f"#{sid} {'📈' if knd == 'rec' else '📊'} {asset_label(sym, lang)} {DEC_LABEL.get(dec, DEC_LABEL['wait'])[1 if lang == 'en' else 0]} | {conf if conf is not None else '—'}% | {icon.get(res, '⏳')} | {str(created)[:16]}\n"
-    sg = SignalStore.stats(uid)
+    sg = await adb(SignalStore.stats, uid)
     await _safe_reply(msg, text + f"\n🎯 ✅ {sg['win']} | ❌ {sg['loss']} | ➖ {sg['draw']} | {sg['winrate']}")
 
 
@@ -4369,9 +4526,7 @@ async def handle_chat_message(update, context):
         del hist[:-8]
         extra = ("\n\n" + tr('chat_free_note', lang, n=max(0, info['limit'] - Usage.today(uid, 'chat') - 1))) if info.get('free') else ''
         await _deliver(msg, wait, res['content'] + extra)
-        Usage.inc(uid, 'chat')
-        SubscriptionSystem.increment_usage(uid, 'chat')
-        ReferralSystem.add_points(uid, SystemSettings.get('chat_points', 0), 'chat')
+        await adb(lambda: (Usage.inc(uid, 'chat'), SubscriptionSystem.increment_usage(uid, 'chat'), ReferralSystem.add_points(uid, SystemSettings.get('chat_points', 0), 'chat')))
     else:
         ek = (res or {}).get('error_kind', 'unknown')
         _error_times.append(time.time())
@@ -4442,7 +4597,7 @@ async def handle_support(update, context):
     lang = get_lang(uid)
     if is_btn(text, 'cancel') or is_btn(text, 'home'):
         return await return_to_main(update, context)
-    tid = SupportSystem.create_ticket(uid, user.username or str(uid), "دعم", text)
+    tid = await adb(SupportSystem.create_ticket, uid, user.username or str(uid), "دعم", text)
     await notify_admins(context.bot, f"🆘 **دعم #{tid}**\n\n👤 @{user.username or uid} | ID: `{uid}`\n💬 {text[:800]}\n\nللرد: /reply {tid} ردك", perm='tickets')
     await _safe_reply(msg, tr('support_sent', lang, tid=tid))
     return await return_to_main(update, context)
@@ -4767,8 +4922,8 @@ async def user_callback(update, context, data):
 
     if data.startswith("res_"):
         _, sid, res = data.split('_')
-        done = SignalStore.set_result(int(sid), uid, res)
-        sg = SignalStore.stats(uid)
+        done = await adb(SignalStore.set_result, int(sid), uid, res)
+        sg = await adb(SignalStore.stats, uid)
         icon = {'win': '✅', 'loss': '❌', 'draw': '➖'}[res]
         await q.answer((f"{icon} " if done else "⛔ ") + f"✅{sg['win']} ❌{sg['loss']} ➖{sg['draw']} | {sg['winrate']}", show_alert=False)
         return True
@@ -6746,6 +6901,7 @@ async def feature_callback(update, context, data):
     return False
 
 
+
 # ============================================
 # المهام الدورية
 # ============================================
@@ -7063,7 +7219,7 @@ def act():
 # التشغيل
 # ============================================
 async def post_init(application: Application):
-    asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(max_workers=64))
+    asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(max_workers=int(os.environ.get('EXECUTOR_THREADS', '96'))))
     jq = application.job_queue
     if jq:
         jq.run_repeating(hourly_job, interval=3600, first=90)
@@ -7095,14 +7251,48 @@ async def main_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await admin_callback(update, context, data)
 
 
+class UserSerialProcessor(BaseUpdateProcessor):
+    """مستخدمون مختلفون بالتوازي (حتى 256)، وتحديثات المستخدم الواحد بالتسلسل: يمنع تضارب حالة المحادثة عند الضغط السريع"""
+    def __init__(self, max_concurrent=256):
+        super().__init__(max_concurrent)
+        self._locks = {}
+
+    async def initialize(self):
+        pass
+
+    async def shutdown(self):
+        pass
+
+    async def do_process_update(self, update, coroutine):
+        u = getattr(update, 'effective_user', None) if isinstance(update, Update) else None
+        if not u:
+            await coroutine
+            return
+        entry = self._locks.setdefault(u.id, [asyncio.Lock(), 0])
+        entry[1] += 1
+        try:
+            async with entry[0]:
+                await coroutine
+        finally:
+            entry[1] -= 1
+            if entry[1] <= 0:
+                self._locks.pop(u.id, None)
+
+
 async def start_admin_cmd(update, context):
     if Admins.is_admin(update.effective_user.id):
         await start_admin(update, context)
 
 
 def build_application():
-    application = (Application.builder().token(TOKEN).concurrent_updates(256).connection_pool_size(256)
-                   .pool_timeout(30).read_timeout(30).write_timeout(30).post_init(post_init).build())
+    builder = (Application.builder().token(TOKEN).concurrent_updates(UserSerialProcessor(int(os.environ.get('MAX_CONCURRENT_UPDATES', '256'))))
+               .connection_pool_size(256).pool_timeout(30).read_timeout(30).write_timeout(30).post_init(post_init))
+    try:                                                         # يحمي من حدّ تيليجرام (30 رسالة/ث) عند الذروة بإعادة المحاولة تلقائياً
+        from telegram.ext import AIORateLimiter
+        builder = builder.rate_limiter(AIORateLimiter(overall_max_rate=30, overall_time_period=1, max_retries=3))
+    except Exception as e:
+        log.warning("AIORateLimiter غير متاح (%s) — ثبّت python-telegram-bot[rate-limiter]", e)
+    application = builder.build()
     text = filters.TEXT & ~filters.COMMAND
     imgs = filters.PHOTO | filters.Document.IMAGE
     calc_cb = CallbackQueryHandler(calc_from_signal, pattern=r'^calc_\d+$')
@@ -7133,6 +7323,7 @@ def build_application():
                    CommandHandler("activate", activate_command), calc_cb],
         allow_reentry=True,
     )
+    application.add_handler(TypeHandler(Update, warm_cache), group=-4)
     application.add_handler(TypeHandler(Update, gate), group=-3)
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, user_awaiting_router), group=-2)
     application.add_handler(MessageHandler((filters.TEXT | filters.PHOTO) & ~filters.COMMAND, admin_awaiting_router), group=-1)
